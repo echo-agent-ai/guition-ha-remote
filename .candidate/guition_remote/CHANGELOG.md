@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.3
+
+- Updated the setup guide with copyable YAML and instructions for matching the host port to the panel firmware.
+- Documentation only. The App runtime is unchanged from 0.1.2.
+
 ## 0.1.2
 
 - Fixes startup when Supervisor supplies the same access token under both its current and legacy names. No token belongs in App options.
