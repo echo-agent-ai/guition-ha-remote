@@ -17,7 +17,7 @@ RUN node -e 'const fs = require("node:fs"); \
 LABEL io.hass.name="Guition Remote Dashboard" \
       io.hass.type="addon" \
       io.hass.arch="amd64" \
-      io.hass.version="0.1.1"
+      io.hass.version="0.1.2"
 
 ENTRYPOINT ["node","/opt/guition/launcher.cjs"]
 CMD []

@@ -742,9 +742,16 @@ async function kiosk(env, optionsText, ports) {
   }
 }
 
-async function supervised() {
-  if (Object.keys(process.env).some(name => name.startsWith('GUITION_')))
+async function supervised(startup) {
+  if (!process.env.SUPERVISOR_TOKEN?.trim() ||
+      Object.keys(process.env).some(name => name.startsWith('GUITION_')))
     throw Error('configuration rejected');
+  // Supervisor also supplies the legacy name. Never pass it to the stock policy.
+  if (Object.hasOwn(process.env, 'HASSIO_TOKEN')) {
+    if (process.env.HASSIO_TOKEN !== process.env.SUPERVISOR_TOKEN)
+      throw Error('configuration rejected');
+    delete process.env.HASSIO_TOKEN;
+  }
   // Only reuse the supervised environment checks. Stock receives neither
   // options nor an environment: the owned App has its own strict parser.
   childEnv(process.env, '{}');
@@ -752,20 +759,25 @@ async function supervised() {
   for (const name of Object.keys(process.env)) delete process.env[name];
   Object.assign(process.env, { PATH: '/usr/bin:/bin', HOME: '/tmp', LANG: 'C.UTF-8' });
 
+  startup.stage = 'options';
   const { parseAppOptions, provisionAppBinding } = require('./app-options.cjs');
-  const { provisionAppTls } = require('./app-tls.cjs');
   const text = readOptions();
   // A fresh App can lack both the binding and TLS. Give normal startup an
   // actionable diagnostic, but only generate after setup has bound the panel.
   const { setup, remoteHost } = parseAppOptions(text);
+  startup.stage = 'tls';
+  const { provisionAppTls } = require('./app-tls.cjs');
   if (!setup && provisionAppTls(false) === null) {
     console.error('guition panel TLS missing; enable setup and restart the App');
     process.exitCode = 1;
     return;
   }
+  startup.stage = 'binding';
   const ports = provisionAppBinding(text);
+  startup.stage = 'tls';
   const pin = ports.setup && provisionAppTls(true);
   // The native frontend and dashboard proof require Core over HTTP on 8123.
+  startup.stage = 'kiosk';
   const owned = await kiosk({
     GUITION_MODE: 'standalone',
     URL_BASE: 'http://homeassistant:8123',
@@ -776,6 +788,7 @@ async function supervised() {
   }, undefined, { ...ports, supervisedScratch: true, [panelHost]: remoteHost });
   if (ports.setup) {
     if (await owned.done === 'enrolled') {
+      startup.stage = 'tls';
       if (provisionAppTls(false) !== pin) throw Error('panel TLS changed');
       console.log('guition leaf-sha256=' + pin);
       console.log('guition setup enrolled');
@@ -801,8 +814,9 @@ function main() {
   }
   if (process.argv.length !== 2) throw new Error('invalid invocation');
   if (process.env.GUITION_MODE !== 'standalone' || Object.hasOwn(process.env, 'SUPERVISOR_TOKEN')) {
-    supervised().catch(() => {
-      console.error('guition startup rejected');
+    const startup = { stage: 'environment' };
+    supervised(startup).catch(() => {
+      console.error('guition startup rejected: ' + startup.stage);
       process.exitCode = 1;
     });
     return;

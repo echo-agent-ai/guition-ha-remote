@@ -77,7 +77,8 @@ jobs:
             "${helper[@]}" "$image" /smoke.cjs fixture >/dev/null
           timeout 15 docker exec smoke-core node /smoke.cjs ready
           "${run[@]}" -d --name smoke-app "${isolated[@]}" --ip 172.30.32.3 \
-            --add-host homeassistant:172.30.32.2 -e SUPERVISOR_TOKEN=synthetic-only \
+            --add-host homeassistant:172.30.32.2 \
+            -e SUPERVISOR_TOKEN=synthetic-only -e HASSIO_TOKEN=synthetic-only \
             -v smoke-data:/data "$image" >/dev/null
           timeout 90 docker exec smoke-core node /smoke.cjs probe
 

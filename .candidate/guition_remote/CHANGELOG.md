@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.2
+
+- Fixes startup when Supervisor supplies the same access token under both its current and legacy names. No token belongs in App options.
+- Startup errors now identify the failing stage without logging private values. See **Documentation** for setup and recovery steps.
+- Update the installed App in Home Assistant. Keep existing settings and profiles. The panel still requires TCP 3000.
+
 ## 0.1.1
 
 - Supervisor builds the App from source on amd64 using the pinned Grovety 1.2.5 renderer.
