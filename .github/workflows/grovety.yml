@@ -1,0 +1,86 @@
+name: Check Grovety releases
+
+on:
+  schedule:
+    - cron: '23 7 * * 2'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency: grovety-proposals
+
+jobs:
+  check:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Propose Linux amd64 changes for review
+        shell: python
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          import json, re, subprocess
+
+          def api(*args, data=None):
+              return subprocess.check_output(["gh", "api", *args], input=data, text=True)
+
+          # The Dockerfile's launcher binding identifies the release behind the digest-only FROM.
+          repo = "repos/{owner}/{repo}"
+          docker = api(f"{repo}/contents/.candidate/guition_remote/Dockerfile?ref=main",
+                       "-H", "Accept: application/vnd.github.raw+json")
+          current, = re.findall(r"^# .*Grovety (\S+) launcher\b", docker, re.M)
+          pinned, = re.findall(r"^FROM grovety/crow-ws-server@(sha256:[0-9a-f]{64})$", docker, re.M)
+          stable = re.compile(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}")
+          if not stable.fullmatch(current):
+              raise ValueError("Invalid Grovety release in Dockerfile")
+          baseline = tuple(map(int, current.split(".")))
+
+          hub = "https://hub.docker.com/v2/namespaces/grovety/repositories/crow-ws-server/tags"
+          releases = {}
+          page = 1
+          while True:
+              result = json.loads(subprocess.check_output(
+                  ["curl", "-fsS", "--max-time", "30", f"{hub}?page_size=100&page={page}"]))
+              for tag in result["results"]:
+                  name = tag["name"]
+                  if not stable.fullmatch(name) or tuple(map(int, name.split("."))) < baseline:
+                      continue
+                  children = [i["digest"] for i in tag["images"]
+                              if i["os"] == "linux" and i["architecture"] == "amd64"]
+                  if not children:
+                      continue
+                  digest, = children
+                  if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+                      raise ValueError("Invalid amd64 digest")
+                  releases[name] = digest
+              if not result["next"]:
+                  break
+              page += 1
+
+          if current not in releases:
+              raise ValueError("Pinned release missing from Docker Hub for linux/amd64")
+          if releases[current] == pinned:
+              del releases[current]
+          if not releases:
+              raise SystemExit(0)
+
+          issues = f"{repo}/issues"
+          pages = json.loads(api(f"{issues}?state=all&per_page=100", "--paginate", "--slurp"))
+          seen = {(i["body"] or "").partition("\n")[0].strip() for page in pages for i in page
+                  if "pull_request" not in i and i["user"]["login"] == "github-actions[bot]"}
+          for name, digest in releases.items():
+              marker = f"<!-- grovety:{name}@{digest} -->"
+              if marker in seen:
+                  continue
+              change = "retag" if name == current else "release"
+              title = f"Review Grovety {name} {change} (linux/amd64)"
+              body = (f"{marker}\n\nDocker Hub: `grovety/crow-ws-server:{name}` → `{digest}`\n\n"
+                      f"Current pin: `{current}` → `{pinned}`\n\n"
+                      "Manually verify provenance, rights, compatibility and hashes before "
+                      "a separately approved pin, App version and changelog update. "
+                      "Run the full export, test and release process before promotion.")
+              api(issues, "--method", "POST", "--input", "-", data=json.dumps(dict(title=title, body=body)))

@@ -1,0 +1,1239 @@
+'use strict';
+
+const fs = require('node:fs');
+const http = require('node:http');
+const path = require('node:path');
+const net = require('node:net');
+const tls = require('node:tls');
+const { spawn } = require('node:child_process');
+const { createHash, X509Certificate } = require('node:crypto');
+const { createRequire } = require('node:module');
+const { performance } = require('node:perf_hooks');
+const { childEnv } = require('./policy.cjs');
+const { privateIPv4 } = require('./app-options.cjs');
+const { startOwnedKiosk } = require('./renderer-kiosk.cjs');
+const { readProductBinding, validateProductBinding } = require('./product-binding.cjs');
+const { createProductPage } = require('./product-page.cjs');
+const { createProductController, witnessAdapter } = require('./product-controller.cjs');
+const { createProductDisplay } = require('./product-display.cjs');
+const { beginProductAttempt } = require('./product-private-attempt.cjs');
+const { createHaProof } = require('./ha-proof.cjs');
+const { createHaTransport } = require('./ha-transport.cjs');
+
+const gatewayReady = '/tmp/crow-screens/gateway.ready';
+// Only the no-argument supervised entrypoint selects a LAN receiver.
+const panelHost = Symbol('supervised panel host');
+// The App ships only on amd64; local ARM64 integration uses its own stock bridge.
+const stockBridgeHash = {
+  x64: '30f5848d9c611731e2868590b8b0c7d5a8ad019fd09ded3b489c21f03eb88139',
+  arm64: '7367d4e7fd1b4994c1643a05c7570250b3f2539c4cac6d5bae94095dabe83598'
+}[process.arch];
+const stockGatewayHash = 'f7db8da70721169d54630831b2e4de6243f19ed6fbded2acc86cf661af4dc5d8';
+
+function leafPin(pem) {
+  return createHash('sha256').update(new X509Certificate(pem).raw).digest('hex');
+}
+
+function readPin() {
+  return leafPin(fs.readFileSync('/data/tls/cert.pem'));
+}
+
+function readOptions() {
+  try {
+    return fs.readFileSync('/data/options.json', 'utf8');
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    return undefined;
+  }
+}
+
+function start(env, optionsText, spawnChild = spawn) {
+  if (env.GUITION_MODE !== 'standalone') throw Error('configuration rejected');
+  const child = spawnChild('/bin/bash', ['/opt/guition/stock-run'], {
+    cwd: '/app',
+    env: childEnv(env, optionsText),
+    // Stock browser diagnostics include navigation URLs and unparsed IPC.
+    stdio: 'ignore'
+  });
+  if (env.GUITION_MODE === 'standalone') {
+    // Bound the entire pilot, independently of client activity or dashboard readiness.
+    let force;
+    const deadline = setTimeout(() => {
+      child.kill('SIGTERM');
+      force = setTimeout(() => child.kill('SIGKILL'), 5000);
+    }, 15 * 60 * 1000);
+    child.once('close', () => {
+      clearTimeout(deadline);
+      clearTimeout(force);
+    });
+  }
+  return child;
+}
+
+function forwardSignals(child, source = process) {
+  for (const signal of ['SIGINT', 'SIGTERM']) {
+    const forward = () => child.kill(signal);
+    source.on(signal, forward);
+    child.once('close', () => source.off(signal, forward));
+  }
+}
+
+async function startOwnedBridge({ display, onLoss,
+  executable = '/app/bridge',
+  socket = '/tmp/crow-screens/1/bridge.sock',
+  tlsCert = '/data/tls/cert.pem', tlsKey = '/data/tls/key.pem',
+  spawnChild = spawn, ready = () => fs.statSync(socket, { throwIfNoEntry: false })?.isSocket() }) {
+  if (!stockBridgeHash || typeof onLoss !== 'function' ||
+      createHash('sha256').update(fs.readFileSync(executable)).digest('hex') !== stockBridgeHash ||
+      !fs.statSync(tlsCert).isFile() || !fs.statSync(tlsKey).isFile())
+    throw Error('bridge startup rejected');
+  const env = {
+    PATH: '/usr/bin:/bin', HOME: '/tmp', LANG: 'C.UTF-8',
+    DISPLAY: display.display, XAUTHORITY: display.authority,
+    IPC_SOCKET: socket, CDP_URL: 'http://127.0.0.1:9222',
+    HA_BASE: 'http://homeassistant:8123', AUTOLOGIN_GRACE_MS: '2147483647',
+    SCREEN_ID: '1', SCREEN_COUNT: '1', FRAMEBUFFER_PATH: display.framebuffer,
+    FRAMEBUFFER_DIR: path.dirname(display.framebuffer), WS_BIND_ADDRESS: '127.0.0.1',
+    TRUST_GATEWAY_METADATA: '1', SCREEN_WS_PORT: '13000', WS_PORT: '3000',
+    JOBS: '1', TLS_CERT: tlsCert, TLS_KEY: tlsKey, MAX_CLIENTS: '1'
+  };
+  const args = ['--port', '13000', '--socket', socket, '--width', '1280', '--height', '800',
+    '--tile', '256', '--fps', '15', '--quality', '80', '--full-frame-every', '0',
+    '--max-queue', '131072', '--input-boost-ms', '400', '--input-boost-fps', '60',
+    '--encode-nice', '5', '--min-quality', '40', '--refine-quality', '95',
+    '--refine-idle-ms', '250', '--refine-tiles', '1', '--max-clients', '1',
+    '--max-message-size', '65536', '--tls-cert', tlsCert, '--tls-key', tlsKey,
+    '--url-base', 'http://homeassistant:8123'];
+  const child = spawnChild(executable, args, { cwd: '/app', env, detached: true, stdio: 'ignore' });
+  let stopping = false, lost = false, closing;
+  const loss = () => {
+    if (stopping || lost) return;
+    lost = true;
+    onLoss();
+  };
+  const settled = new Promise(resolve => {
+    child.once('error', loss);
+    child.once('close', () => { loss(); resolve(); });
+  });
+  function close() {
+    if (!closing) closing = (async () => {
+      stopping = true;
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill('SIGTERM');
+        await Promise.race([settled, new Promise(resolve => setTimeout(resolve, 1200))]);
+        if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+      }
+      await settled;
+    })();
+    return closing;
+  }
+  try {
+    for (let i = 0; i < 100 && !lost && child.exitCode === null; i++) {
+      if (ready() && !lost && child.exitCode === null) return Object.freeze({ close });
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    throw Error('bridge startup rejected');
+  } catch {
+    await close();
+    throw Error('bridge startup rejected');
+  }
+}
+
+// Product-only tunnel to the already-owned loopback bridge. No public socket,
+// request parsing policy or stock module changes are introduced here.
+async function startOwnedPrivateGateway({
+  stock = '/app/screen_gateway.js', expectedHash = stockGatewayHash,
+  cert = fs.readFileSync('/data/tls/cert.pem'),
+  key = fs.readFileSync('/data/tls/key.pem'),
+  createGateway
+} = {}) {
+  let gateway;
+  try {
+    if (createHash('sha256').update(fs.readFileSync(stock)).digest('hex') !== expectedHash)
+      throw Error('gateway startup rejected');
+    const factory = createGateway ?? require(stock).createGateway;
+    if (typeof factory !== 'function') throw Error('gateway startup rejected');
+    gateway = factory({ host: '127.0.0.1', port: 13001, count: 1, maxClients: 1,
+      cert, key });
+    await gateway.start();
+    const address = gateway.address();
+    if (address?.address !== '127.0.0.1' || address?.family !== 'IPv4' ||
+        address?.port !== 13001) throw Error('gateway startup rejected');
+    let closing;
+    return Object.freeze({ port: 13001, close: () => (closing ??= gateway.stop()) });
+  } catch {
+    try { await gateway?.stop(); } catch { /* Startup already refused. */ }
+    throw Error('gateway startup rejected');
+  }
+}
+
+async function startOwnedProductController({ socket, binding, dashboard, original,
+  currentBinding, attempt, onLoss, onConfigured }) {
+  const origin = 'http://homeassistant:8123';
+  const WebSocket = createRequire('/app/browser_ctl.js')('ws');
+  const transport = createHaTransport({ origin, WebSocket });
+  const prove = createHaProof({ origin, route: binding.dashboard_path,
+    userId: binding.user_id, username: binding.login, ...transport });
+  const stream = net.createConnection(socket);
+  try {
+    await new Promise((resolve, reject) => {
+      const deadline = setTimeout(() => reject(Error('product controller rejected')), 2000);
+      stream.once('connect', () => { clearTimeout(deadline); resolve(); });
+      stream.once('error', () => { clearTimeout(deadline); reject(Error('product controller rejected')); });
+    });
+    return createProductController({ socket: stream, binding, dashboard, original, attempt,
+      currentBinding, onLoss, onConfigured,
+      authenticate: ({ username, password, signal }) => {
+        const now = performance.now();
+        return prove({ username, password, signal, deadline: now + 20000,
+          cleanupDeadline: now + 24000 });
+      } });
+  } catch {
+    stream.destroy();
+    throw Error('product controller rejected');
+  }
+}
+
+function makeOwnedProductDisplay({ binding, original, dashboard, display, attempt,
+  configured, onLoss, onPong, retireExpectedReceiver, onAuthenticatedRequest,
+  profile, sustained, remoteHost }) {
+  const origin = 'http://homeassistant:8123';
+  const WebSocket = createRequire('/app/browser_ctl.js')('ws');
+  const transport = createHaTransport({ origin, WebSocket });
+  const prove = createHaProof({ origin, route: binding.dashboard_path,
+    userId: binding.user_id, username: binding.login, ...transport });
+  return createProductDisplay({
+    binding, profile, sustained, remoteHost, original, dashboard, display, attempt, configured, onLoss, onPong,
+    retireExpectedReceiver, onAuthenticatedRequest,
+    ws: WebSocket,
+    createWitness: () => witnessAdapter(original, dashboard, binding),
+    authenticate: ({ username, password, signal }) => {
+      const now = performance.now();
+      return prove({ username, password, signal, deadline: now + 20000,
+        cleanupDeadline: now + 24000 });
+    }
+  });
+}
+
+async function startOwnedReceiver({ owner, [panelHost]: remoteHost, cert = '/data/tls/cert.pem',
+  key = '/data/tls/key.pem', createServer = tls.createServer, onLoss }) {
+  if (typeof owner?.accept !== 'function' || typeof onLoss !== 'function')
+    throw Error('product receiver rejected');
+  const lan = remoteHost !== undefined;
+  const listen = lan ? '0.0.0.0' : '127.0.0.1';
+  let server;
+  const sockets = new Set();
+  let stopping = false;
+  const loss = () => { if (!stopping) onLoss(); };
+  try {
+    server = createServer({ cert: fs.readFileSync(cert), key: fs.readFileSync(key),
+      requestCert: false, rejectUnauthorized: false }, socket => {
+      sockets.add(socket);
+      socket.once('close', () => sockets.delete(socket));
+      try { owner.accept(socket); }
+      catch { socket.destroy(); }
+    });
+    server.on('connection', socket => {
+      if (lan && !privateIPv4(socket.remoteAddress)) return socket.destroy();
+      sockets.add(socket);
+      socket.once('close', () => sockets.delete(socket));
+    });
+    server.maxConnections = 1;
+    await new Promise((resolve, reject) => {
+      const failed = error => reject(error);
+      server.once('error', failed);
+      server.once('listening', () => server.removeListener('error', failed));
+      server.listen(3000, listen, resolve);
+    });
+    server.on('error', loss);
+    server.on('close', loss);
+    const address = server.address();
+    if (address?.address !== listen || address.family !== 'IPv4' || address.port !== 3000)
+      throw Error();
+    let closing;
+    return Object.freeze({ close: () => (closing ??= new Promise((resolve, reject) => {
+      stopping = true;
+      for (const socket of sockets) socket.destroy();
+      server.close(error => error ? reject(error) : resolve());
+    })) });
+  } catch {
+    stopping = true;
+    for (const socket of sockets) socket.destroy();
+    try { server?.close(); } catch { /* Startup never reached listen. */ }
+    throw Error('product receiver rejected');
+  }
+}
+
+// Ingress reaches the App on its container IPv4 interface. This port has no
+// host mapping. The adapter checks the actual Supervisor peer on every request.
+function ownSetupListener(original, browserOrigin, createServer, onLoss) {
+  const { activatePanelSetup } = require('./panel-setup.cjs');
+  const view = activatePanelSetup({ mode: 'setup', browserOrigin, original });
+  let server, closing, listening = false;
+  const ready = new Promise((resolve, reject) => {
+    function lost() {
+      if (closing) return;
+      if (listening) onLoss();
+      else reject(Error('setup listener rejected'));
+    }
+    server = createServer(view.handle);
+    server.on('error', lost);
+    server.on('close', lost);
+    server.once('listening', () => {
+      const address = server.address();
+      if (address?.address !== '0.0.0.0' || address.port !== 8099) return lost();
+      listening = true;
+      resolve();
+    });
+    server.listen(8099, '0.0.0.0');
+  });
+  function close() {
+    if (!closing) {
+      const drained = view.shutdown();
+      closing = (async () => {
+        // Join an outstanding bind even if a signal arrived during startup.
+        await ready.catch(() => {});
+        const stopped = new Promise((resolve, reject) => {
+          if (!server) return resolve();
+          // Allow the Finish response to flush, but bound idle/partial requests.
+          const cutoff = setTimeout(() => server.closeAllConnections(), 3000);
+          server.close(error => {
+            clearTimeout(cutoff);
+            if (error && error.code !== 'ERR_SERVER_NOT_RUNNING') reject(Error('setup close failed'));
+            else resolve();
+          });
+        });
+        try { await stopped; } finally { await drained; }
+      })();
+    }
+    return closing;
+  }
+  return { ready, done: view.done, close };
+}
+
+// Serialized into the original page. Only the identity verdict leaves it.
+async function panelSignedIn(userId) {
+  const hass = document.querySelector('home-assistant')?.hass;
+  const connection = hass?.connection;
+  const socket = connection?.socket;
+  const matches = user => user?.id === userId && user.is_admin === false && user.is_owner === false;
+  function connected() {
+    const current = document.querySelector('home-assistant')?.hass;
+    return window.location.origin === 'http://homeassistant:8123' &&
+      !/^\/auth(?:\/|$)/.test(window.location.pathname) &&
+      document.getElementById('ha-launch-screen') === null &&
+      current?.connected === true && current.connection === connection &&
+      connection?.connected === true && connection.socket === socket &&
+      socket?.readyState === 1 && socket.url === 'ws://homeassistant:8123/api/websocket' &&
+      matches(current.user);
+  }
+  if (!connected()) return false;
+  const user = await hass.callWS({ type: 'auth/current_user' });
+  return matches(user) && connected();
+}
+
+function privateDirectoryId(name) {
+  const stat = fs.lstatSync(name, { bigint: true });
+  if (stat.mode !== 0o40700n || stat.uid !== BigInt(process.getuid()))
+    throw Error('scratch directory rejected');
+  return `${stat.dev}:${stat.ino}`;
+}
+
+function createAppScratch() {
+  const dir = fs.mkdtempSync('/tmp/guition-panel-');
+  const id = privateDirectoryId(dir);
+  const socket = dir + '/bridge.sock';
+  let bound;
+  function inspect() {
+    if (privateDirectoryId(dir) !== id) throw Error('scratch directory changed');
+    const stat = fs.lstatSync(socket, { bigint: true, throwIfNoEntry: false });
+    if (!stat) return;
+    if (!stat.isSocket() || stat.uid !== BigInt(process.getuid()) || stat.nlink !== 1n)
+      throw Error('bridge socket rejected');
+    return `${stat.dev}:${stat.ino}:${stat.ctimeNs}`;
+  }
+  return {
+    socket,
+    bridgeReady() {
+      bound = inspect();
+      if (!bound) throw Error('bridge socket missing');
+    },
+    close() {
+      // The bridge may already have unlinked its socket. Never sweep the directory.
+      const current = inspect();
+      if (current) {
+        if (current !== bound) throw Error('bridge socket changed');
+        fs.unlinkSync(socket);
+      }
+      fs.rmdirSync(dir);
+    }
+  };
+}
+
+async function kiosk(env, optionsText, ports) {
+  // An explicit standalone entry point; the bridge is opt-in and loopback-only.
+  childEnv(env, optionsText);
+  if (Object.hasOwn(env, 'GUITION_PRODUCT_INTERACTIVE') &&
+      (env.GUITION_PRODUCT_INTERACTIVE !== '1' ||
+        env.GUITION_BRIDGE_LIFECYCLE !== '1'))
+    throw Error('product interactive rejected');
+  if (Object.hasOwn(env, 'GUITION_PRODUCT_SUSTAINED') &&
+      (env.GUITION_PRODUCT_SUSTAINED !== '1' ||
+        env.GUITION_PRODUCT_INTERACTIVE !== '1' ||
+        env.GUITION_BRIDGE_LIFECYCLE !== '1'))
+    throw Error('product sustained rejected');
+  const persistent = Object.hasOwn(env, 'GUITION_PRODUCT_PERSISTENT');
+  if (persistent && (env.GUITION_PRODUCT_PERSISTENT !== '1' ||
+      env.GUITION_PRODUCT_SUSTAINED !== '1' || env.GUITION_PRODUCT_INTERACTIVE !== '1' ||
+      env.GUITION_BRIDGE_LIFECYCLE !== '1'))
+    throw Error('product persistent rejected');
+  if (env.GUITION_MODE !== 'standalone') throw Error('kiosk mode rejected');
+  const setupOnly = Object.hasOwn(ports ?? {}, 'setup');
+  const remoteHost = ports?.[panelHost];
+  if (remoteHost !== undefined && (!persistent || setupOnly)) throw Error('panel mode rejected');
+  const browserOrigin = setupOnly ? ports.setup?.browserOrigin : undefined;
+  if (setupOnly && (!persistent || typeof browserOrigin !== 'string' ||
+      !URL.canParse(browserOrigin) || !/^https?:\/\//.test(browserOrigin) ||
+      new URL(browserOrigin).origin !== browserOrigin))
+    throw Error('setup option rejected');
+  if (Object.hasOwn(env, 'GUITION_BRIDGE_LIFECYCLE') &&
+      env.GUITION_BRIDGE_LIFECYCLE !== '1') throw Error('bridge mode rejected');
+  const { directory = '/dev/shm/crow-screen-1', base = '/tmp/crow-screens/1',
+    source = process, announce = console.log, supervisedScratch = false,
+    startKiosk = startOwnedKiosk, startBridge = startOwnedBridge,
+    createSetupServer = http.createServer,
+    startController = startOwnedProductController,
+    startGateway = startOwnedPrivateGateway,
+    makeProductDisplay = makeOwnedProductDisplay,
+    startReceiver = startOwnedReceiver,
+    beginAttempt = ({ binding, onNative, onLoss }) =>
+      beginProductAttempt({ binding, pin: readPin(), onNative, onLoss }),
+    makeProductPage = createProductPage,
+    readBinding = readProductBinding } = ports ?? {};
+  const productBinding = env.GUITION_BRIDGE_LIFECYCLE === '1' ?
+    validateProductBinding(readBinding()) : null;
+  if (!supervisedScratch) {
+    fs.mkdirSync('/tmp/crow-screens', { recursive: true, mode: 0o700 });
+    fs.mkdirSync(base, { mode: 0o700 });
+  }
+  fs.mkdirSync(directory, { mode: 0o700 });
+  const displayId = supervisedScratch && privateDirectoryId(directory);
+  let owned, bridge, dashboard, controller, gateway, attempt, productDisplay, receiver;
+  // One bridge, one private open per generation. Stock numbers panels from 1,
+  // independently of auth request IDs and the browser touch pointer.
+  let panelNumber = 1;
+  let setupOwner, resolveSetup, cancelled = false;
+  let timer, stopping, kioskStartup, bridgeStartup, controllerStartup, gatewayStartup,
+    receiverStartup, confirmations = 0, generation, initialGeneration, recovering,
+    rearm, recoveryTimer, returnTimer;
+  const interactive = env.GUITION_PRODUCT_INTERACTIVE === '1';
+  const sustained = env.GUITION_PRODUCT_SUSTAINED === '1';
+  let scratch, socket;
+  const origin = 'http://homeassistant:8123';
+  async function startPanel() {
+    if (setupOnly) throw Error('setup cannot start panel');
+    bridgeStartup = Promise.resolve(startBridge({ display: owned.display, socket,
+      onLoss: fatal }));
+    bridge = await bridgeStartup;
+    scratch?.bridgeReady();
+    if (stopping || owned.loss() || (persistent && !dashboard.ready()))
+      throw Error('bridge startup rejected');
+    initialGeneration = generation = {};
+    await startGeneration(generation);
+  }
+
+  async function startSetup() {
+    const { original } = owned;
+    const { page } = original;
+    if (page.url() === 'about:blank')
+      await page.waitForURL(url => url.origin === origin, { waitUntil: 'commit', timeout: 10000 });
+    if (!page.url().startsWith(origin + '/') || await original.verify() !== true ||
+        stopping || owned.loss() || !page.url().startsWith(origin + '/'))
+      throw Error('setup page rejected');
+    const done = new Promise(resolve => { resolveSetup = resolve; });
+    setupOwner = ownSetupListener(original, browserOrigin, createSetupServer, fatal);
+    await setupOwner.ready;
+    if (stopping || owned.loss()) throw Error('setup stopped');
+    setupOwner.done.then(async result => {
+      await setupOwner.close();
+      if (stopping) return;
+      if (result !== 'finished' || owned.loss()) return stop();
+      // Only after the last remote action and listener have both retired.
+      dashboard = makeProductPage({ original, binding: productBinding, origin, onLoss: fatal });
+      awaitPanelLogin();
+    }).catch(fatal);
+    return Object.freeze({ done, close: () => stop() });
+  }
+
+  // Give the operator the original browser immediately. Wait passively for HA
+  // to finish native sign-in; never start the panel on the sign-in surface.
+  function awaitPanelLogin() {
+    const { original } = owned;
+    const { page } = original;
+    const expected = origin + productBinding.dashboard_path;
+    const prompt = page.locator('ha-store-auth-card:visible, ha-authorize:visible, ' +
+      'ha-dialog:visible, [role="dialog"]:visible, input[type="password"]:visible');
+    // Redirects can discard the execution context. Uncertainty means wait.
+    const remember = setupOnly && page.getByRole('checkbox', {
+      name: 'Keep me logged in', exact: true
+    });
+    async function blocked() {
+      try { return await prompt.count() !== 0 || (setupOnly && await remember.count() !== 0); }
+      catch { return true; }
+    }
+    let navigated = false, started = false;
+    timer = setTimeout(fatal, setupOnly ? 30000 : 15 * 60 * 1000);
+    function schedule() {
+      if (!stopping) returnTimer = setTimeout(() => {
+        poll().catch(() => { if (!stopping) fatal(); });
+      }, 200);
+    }
+    async function poll() {
+      if (stopping || owned.loss()) return;
+      if (!started) {
+        const url = page.url();
+        if (!url.startsWith(origin + '/') || /^\/auth(?:\/|$)/.test(new URL(url).pathname) ||
+            await original.verify() !== true || stopping || await blocked() || stopping)
+          return schedule();
+        const signedIn = await page.evaluate(panelSignedIn, productBinding.user_id)
+          .catch(() => false);
+        if (signedIn !== true || stopping || await blocked() ||
+            await original.verify() !== true || stopping || owned.loss() || page.url() !== url)
+          return schedule();
+        if (url !== expected) {
+          if (navigated) throw Error('dashboard redirect rejected');
+          navigated = true;
+          await page.goto(expected, { waitUntil: 'domcontentloaded' });
+          return schedule();
+        }
+        dashboard.start();
+        started = true;
+      }
+      if (!dashboard.ready() || await blocked() || stopping) return schedule();
+      if (await original.verify() !== true || stopping || owned.loss() ||
+          page.url() !== expected || !dashboard.ready()) throw Error('dashboard rejected');
+      if (setupOnly) {
+        if (await page.evaluate(panelSignedIn, productBinding.user_id) !== true || stopping ||
+            await blocked() || await original.verify() !== true || stopping || owned.loss() ||
+            page.url() !== expected || !dashboard.ready()) throw Error('setup rejected');
+        return stop(false, true);
+      }
+      clearTimeout(timer);
+      await startPanel();
+      if (!stopping) announce('guition kiosk ready');
+    }
+    schedule();
+  }
+  function fatal() {
+    stop(true).catch(() => { source.exitCode = 1; });
+  }
+  function current(owner) {
+    return !stopping && generation === owner && !owned.loss();
+  }
+  function receiverLoss(owner, reason, verifiedClose = false) {
+    if (!current(owner)) return;
+    // A verified terminal Pong 2 permits retirement, never a live input lease.
+    const confirmed = confirmations >= 2 || (confirmations === 1 && verifiedClose === true);
+    if (!interactive || !confirmed || reason !== 'transport-closed')
+      return fatal();
+    confirmations = 0;
+    recovering = true;
+    generation = null;
+    clearTimeout(recoveryTimer);
+    recoveryTimer = setTimeout(fatal, 30000);
+    // Withdraw the old generation synchronously; no callback from it can
+    // grant a lease or terminate the replacement.
+    const old = { attempt, productDisplay, receiver, controller };
+    try {
+      old.controller.armRetirement(panelNumber);
+      old.attempt.close();
+    } catch { return fatal(); }
+    rearm = (async () => {
+      try {
+        if (await old.productDisplay.close() !== true) throw Error();
+        await old.receiver.close();
+        receiver = receiverStartup = undefined;
+        await old.controller.close();
+        controller = controllerStartup = undefined;
+        productDisplay = attempt = undefined;
+        if (stopping || owned.loss()) return;
+        if (++panelNumber > 0xffffffff) throw Error();
+        const next = {};
+        generation = next;
+        confirmations = 0;
+        await startGeneration(next, true);
+        if (!stopping && !current(next)) throw Error();
+      } catch { fatal(); }
+      finally { rearm = undefined; }
+    })();
+  }
+  async function startGeneration(owner, fresh = false) {
+    productDisplay = makeProductDisplay({
+      binding: productBinding, remoteHost,
+      profile: interactive ? 'product-interactive-v1' : 'product-display-v1',
+      sustained,
+      original: owned.original, dashboard, display: owned.display,
+      attempt: () => owner.attempt, configured: () => owner.controller?.configured() === true,
+      onPong: number => {
+        if (!current(owner)) return;
+        confirmations = number;
+        if (fresh && number >= 2) {
+          recovering = false;
+          clearTimeout(recoveryTimer);
+        }
+      },
+      retireExpectedReceiver: () => {
+        if (!current(owner) || !owner.controller || !owner.attempt ||
+            owner.controller.configured() !== true)
+          throw Error('product receiver rejected');
+        const retired = owner.controller.close();
+        owner.attempt.close();
+        return retired;
+      },
+      ...(fresh || sustained ? { onAuthenticatedRequest: async password => {
+        if (!current(owner) || (!recovering && !(sustained && owner === initialGeneration)) ||
+            owner.attempt.active()) throw Error();
+        await owner.attempt.open(password);
+        if (!current(owner)) throw Error();
+      } } : {}),
+      onLoss: (reason, verifiedClose) => receiverLoss(owner, reason, verifiedClose)
+    });
+    owner.productDisplay = productDisplay;
+    attempt = beginAttempt({ binding: productBinding,
+      onNative: bytes => owner.productDisplay.onNative(bytes),
+      onLoss: (reason, accepted) => {
+        if (!current(owner)) return;
+        if (interactive && confirmations >= 2 && accepted === true &&
+            ['product-upgrade-closed', 'product-upgrade-eof',
+              'product-upgrade-transport'].includes(reason))
+          receiverLoss(owner, 'transport-closed');
+        else fatal();
+      } });
+    owner.attempt = attempt;
+    if (!current(owner)) throw Error('product attempt rejected');
+    controllerStartup = Promise.resolve(startController({ socket,
+      binding: productBinding, dashboard, original: owned.original,
+      currentBinding: readBinding, attempt,
+      onConfigured: () => { if (current(owner)) owner.productDisplay.onConfigured(); },
+      onLoss: () => { if (current(owner)) fatal(); } }));
+    controller = await controllerStartup;
+    owner.controller = controller;
+    if (fresh && stopping) return;
+    if (!current(owner)) throw Error('product controller rejected');
+    if (!gateway) {
+      gatewayStartup = Promise.resolve(startGateway());
+      gateway = await gatewayStartup;
+      if (!current(owner)) throw Error('gateway startup rejected');
+    }
+    receiverStartup = Promise.resolve(startReceiver({ owner: productDisplay, [panelHost]: remoteHost,
+      onLoss: () => { if (current(owner)) fatal(); } }));
+    receiver = await receiverStartup;
+    owner.receiver = receiver;
+    if (fresh && stopping) return;
+    if (!current(owner)) throw Error('product receiver rejected');
+  }
+  function stop(failed = false, enrolled = false) {
+    if (!enrolled) cancelled = true;
+    if (failed) source.exitCode = 1;
+    if (!stopping) stopping = (async () => {
+      clearTimeout(timer);
+      clearTimeout(recoveryTimer);
+      clearTimeout(returnTimer);
+      if (setupOwner) {
+        try { await setupOwner.close(); }
+        catch { source.exitCode = 1; }
+      }
+      // Join retirement or successful late startup before closing its owners.
+      // A pending terminal postcheck still needs the private attempt alive.
+      if (rearm) await rearm;
+      if (productDisplay?.terminalCheck) await productDisplay.terminalCheck;
+      try { attempt?.close(); }
+      catch { source.exitCode = 1; }
+      try { if (await productDisplay?.close() === false) source.exitCode = 1; }
+      catch { source.exitCode = 1; }
+      try { receiver = await receiverStartup ?? receiver; }
+      catch { source.exitCode = 1; }
+      try { await receiver?.close(); }
+      catch { source.exitCode = 1; }
+      try { gateway = await gatewayStartup ?? gateway; }
+      catch { source.exitCode = 1; }
+      try { await gateway?.close(); }
+      catch { source.exitCode = 1; }
+      try { controller = await controllerStartup ?? controller; }
+      catch { source.exitCode = 1; }
+      try { await controller?.close(); }
+      catch { source.exitCode = 1; }
+      try { bridge = await bridgeStartup ?? bridge; }
+      catch { source.exitCode = 1; }
+      try { await bridge?.close(); }
+      catch { source.exitCode = 1; }
+      try { await dashboard?.close(); }
+      catch { source.exitCode = 1; }
+      try { owned = await kioskStartup ?? owned; }
+      catch { source.exitCode = 1; }
+      try { await owned?.close(); }
+      catch { source.exitCode = 1; }
+      try {
+        if (supervisedScratch && privateDirectoryId(directory) !== displayId)
+          throw Error('display directory changed');
+        fs.rmdirSync(directory);
+      }
+      catch { source.exitCode = 1; }
+      try { scratch?.close(); }
+      catch { source.exitCode = 1; }
+      resolveSetup?.(enrolled && !cancelled && !source.exitCode ? 'enrolled' : 'cancelled');
+    })();
+    return stopping;
+  }
+  for (const signal of ['SIGINT', 'SIGTERM']) source.once(signal, () => {
+    stop().catch(() => { source.exitCode = 1; });
+  });
+  try {
+    if (supervisedScratch) scratch = createAppScratch();
+    socket = scratch?.socket ?? base + '/bridge.sock';
+    kioskStartup = Promise.resolve(startKiosk({
+      directory, attach: !!productBinding,
+      ...(persistent ? { persistentPanelUserId: productBinding.user_id } :
+        { profile: base + '/chromium' }),
+      onLoss: () => { console.error('guition kiosk lost'); stop(true).catch(() => {
+        source.exitCode = 1;
+      }); }
+    }));
+    owned = await kioskStartup;
+    if (stopping || owned.loss()) throw Error('kiosk startup rejected');
+    if (env.GUITION_BRIDGE_LIFECYCLE === '1') {
+      if (!owned.original) throw Error('kiosk original page rejected');
+      if (setupOnly) return await startSetup();
+      dashboard = makeProductPage({ original: owned.original, binding: productBinding,
+        origin,
+        onLoss: () => { stop(true).catch(() => { source.exitCode = 1; }); } });
+      if (persistent) awaitPanelLogin();
+      else {
+        dashboard.start();
+        await startPanel();
+      }
+    }
+    if (!sustained) timer = setTimeout(() => {
+      stop().catch(() => { source.exitCode = 1; });
+    }, 15 * 60 * 1000);
+    if (!persistent) announce('guition kiosk ready');
+    return productBinding ? Object.freeze({ ...owned, productBinding, dashboard,
+      ...(persistent ? { close: () => stop() } : {}),
+      async openPrivatePanel(password) {
+        if (stopping || sustained || recovering || generation !== initialGeneration ||
+            !dashboard.ready() || await owned.original.verify() !== true ||
+            stopping || !dashboard.ready()) throw Error('product attempt rejected');
+        return attempt.open(password);
+      },
+      configured: () => !stopping && !recovering && attempt?.verified() === true && dashboard.ready() &&
+        controller.configured() === true,
+      productConfirmations: () => !stopping ? confirmations : 0,
+      productStage: () => recovering ? 'recovering' : productDisplay?.stage?.() ?? 'none',
+      allowProductReceiverStop: () => {
+        if (stopping || confirmations < 2) throw Error('product receiver rejected');
+        productDisplay.allowReceiverClose();
+      },
+      productReceiverStopped: () => productDisplay?.receiverStopped() === true,
+      controllerStage: () => controller?.stage() ?? 'none' }) : owned;
+  } catch (error) {
+    await stop(true);
+    if (setupOnly) throw Error('setup startup rejected');
+    throw error;
+  }
+}
+
+async function supervised() {
+  if (Object.keys(process.env).some(name => name.startsWith('GUITION_')))
+    throw Error('configuration rejected');
+  // Only reuse the supervised environment checks. Stock receives neither
+  // options nor an environment: the owned App has its own strict parser.
+  childEnv(process.env, '{}');
+  // Playwright and the pinned gateway are also loaded into this process.
+  for (const name of Object.keys(process.env)) delete process.env[name];
+  Object.assign(process.env, { PATH: '/usr/bin:/bin', HOME: '/tmp', LANG: 'C.UTF-8' });
+
+  const { parseAppOptions, provisionAppBinding } = require('./app-options.cjs');
+  const { provisionAppTls } = require('./app-tls.cjs');
+  const text = readOptions();
+  // A fresh App can lack both the binding and TLS. Give normal startup an
+  // actionable diagnostic, but only generate after setup has bound the panel.
+  const { setup, remoteHost } = parseAppOptions(text);
+  if (!setup && provisionAppTls(false) === null) {
+    console.error('guition panel TLS missing; enable setup and restart the App');
+    process.exitCode = 1;
+    return;
+  }
+  const ports = provisionAppBinding(text);
+  const pin = ports.setup && provisionAppTls(true);
+  // The native frontend and dashboard proof require Core over HTTP on 8123.
+  const owned = await kiosk({
+    GUITION_MODE: 'standalone',
+    URL_BASE: 'http://homeassistant:8123',
+    GUITION_BRIDGE_LIFECYCLE: '1',
+    GUITION_PRODUCT_INTERACTIVE: '1',
+    GUITION_PRODUCT_SUSTAINED: '1',
+    GUITION_PRODUCT_PERSISTENT: '1'
+  }, undefined, { ...ports, supervisedScratch: true, [panelHost]: remoteHost });
+  if (ports.setup) {
+    if (await owned.done === 'enrolled') {
+      if (provisionAppTls(false) !== pin) throw Error('panel TLS changed');
+      console.log('guition leaf-sha256=' + pin);
+      console.log('guition setup enrolled');
+    } else {
+      console.log('guition setup cancelled');
+      process.exitCode = 1;
+    }
+  }
+}
+
+function main() {
+  process.umask(0o077);
+  if (process.argv.length === 3 && process.argv[2] === 'pin') {
+    console.log(readPin());
+    return;
+  }
+  if (process.argv.length === 3 && process.argv[2] === 'kiosk') {
+    kiosk(process.env, readOptions()).catch(() => {
+      console.error('guition kiosk startup rejected');
+      process.exitCode = 1;
+    });
+    return;
+  }
+  if (process.argv.length !== 2) throw new Error('invalid invocation');
+  if (process.env.GUITION_MODE !== 'standalone' || Object.hasOwn(process.env, 'SUPERVISOR_TOKEN')) {
+    supervised().catch(() => {
+      console.error('guition startup rejected');
+      process.exitCode = 1;
+    });
+    return;
+  }
+  if (Object.hasOwn(process.env, 'GUITION_BRIDGE_LIFECYCLE') ||
+      Object.hasOwn(process.env, 'GUITION_PRODUCT_PERSISTENT') ||
+      Object.hasOwn(process.env, 'GUITION_PRODUCT_SUSTAINED'))
+    throw Error('bridge mode rejected');
+
+  // A stopped container can retain the previous gateway marker.
+  fs.rmSync(gatewayReady, { force: true });
+  const child = start(process.env, readOptions());
+  forwardSignals(child);
+  const timer = setInterval(() => {
+    if (!fs.existsSync(gatewayReady)) return;
+    clearInterval(timer);
+    try {
+      console.log('guition leaf-sha256=' + readPin());
+    } catch {
+      console.error('guition certificate unavailable');
+      process.exitCode = 1;
+      child.kill('SIGTERM');
+    }
+  }, 250);
+  child.once('error', () => {
+    clearInterval(timer);
+    console.error('guition launch failed');
+    process.exitCode = 1;
+  });
+  child.once('close', code => {
+    clearInterval(timer);
+    process.exitCode ||= code ?? 1;
+    if (process.exitCode) console.error('guition renderer stopped');
+  });
+}
+
+if (require.main === module) {
+  try {
+    main();
+  } catch {
+    console.error('guition startup rejected');
+    process.exitCode = 1;
+  }
+}
+
+// Synthetic B custody only. Neither this port nor the fixed reader is
+// dispatched by main. The collector gets read, never publish or a pathname.
+const LOG_LIMIT = 128 * 1024;
+const LINE_LIMIT = 4096;
+
+function requireEvidence(ok) {
+  if (!ok) throw Error('custody_failed');
+}
+
+function createEvidenceStore(parent) {
+  const dir = `${parent}/guition-evidence`;
+  const file = `${dir}/prefix`;
+  const temp = `${dir}/pending`;
+  const uid = BigInt(process.getuid());
+  const stat = path => fs.lstatSync(path, { bigint: true });
+  const fingerprint = s => `${s.dev}:${s.ino}:${s.size}:${s.ctimeNs}:${s.mtimeNs}`;
+  const hash = bytes => createHash('sha256').update(bytes).digest('hex');
+  let published;
+
+  function directory(path) {
+    const s = stat(path);
+    requireEvidence(fs.realpathSync(path) === path && s.uid === uid && s.mode === 0o40700n);
+    return `${s.dev}:${s.ino}`;
+  }
+
+  function regular(s) {
+    requireEvidence(s.uid === uid && s.mode === 0o100600n && s.nlink === 1n &&
+      s.size > 0n && s.size <= BigInt(LOG_LIMIT));
+    return fingerprint(s);
+  }
+
+  let base, scratch;
+  try {
+    base = directory(parent);
+    fs.mkdirSync(dir, { mode: 0o700 });
+    scratch = directory(dir);
+  } catch { throw Error('custody_failed'); }
+
+  function guard() {
+    requireEvidence(directory(parent) === base && directory(dir) === scratch);
+  }
+
+  function inspect() {
+    try {
+      guard();
+      requireEvidence(!arguments.length && published && regular(stat(file)) === published.id);
+      const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+      try {
+        const before = fs.fstatSync(fd, { bigint: true });
+        requireEvidence(regular(before) === published.id);
+        const bytes = Buffer.alloc(Number(before.size));
+        requireEvidence(fs.readSync(fd, bytes) === bytes.length && fs.readSync(fd, Buffer.alloc(1)) === 0);
+        guard();
+        requireEvidence(regular(fs.fstatSync(fd, { bigint: true })) === published.id &&
+          regular(stat(file)) === published.id && hash(bytes) === published.hash);
+        return bytes;
+      } finally { fs.closeSync(fd); }
+    } catch { throw Error('custody_failed'); }
+  }
+
+  // Only an independent fixed capture counts. Publication checks and
+  // producer-loss recovery also inspect the file, but never consume a cut.
+  function read() {
+    requireEvidence(!arguments.length);
+    const bytes = inspect();
+    published.captured = true;
+    return bytes;
+  }
+
+  function wasRead() {
+    return published?.captured === true;
+  }
+
+  function publish(bytes) {
+    let owned = false;
+    try {
+      guard();
+      requireEvidence(Buffer.isBuffer(bytes) && bytes.length > 0 && bytes.length <= LOG_LIMIT &&
+        bytes.at(-1) === 10);
+      if (published) {
+        const prior = inspect();
+        requireEvidence(bytes.subarray(0, prior.length).equals(prior));
+      }
+      const fd = fs.openSync(temp, 'wx', 0o600);
+      owned = true;
+      let written;
+      try {
+        requireEvidence(fs.writeSync(fd, bytes) === bytes.length);
+        fs.fsyncSync(fd);
+        written = regular(fs.fstatSync(fd, { bigint: true }));
+      } finally { fs.closeSync(fd); }
+      guard();
+      requireEvidence(regular(stat(temp)) === written);
+      if (published) requireEvidence(regular(stat(file)) === published.id);
+      else requireEvidence(!fs.lstatSync(file, { throwIfNoEntry: false }));
+      fs.renameSync(temp, file);
+      owned = false;
+      published = { id: regular(stat(file)), hash: hash(bytes), captured: false };
+      return inspect().equals(bytes);
+    } catch {
+      if (owned) {
+        try { guard(); fs.unlinkSync(temp); } catch { /* Custody already lost. */ }
+      }
+      throw Error('custody_failed');
+    }
+  }
+
+  return Object.freeze({ publish, inspect, wasRead, read });
+}
+
+const stages = [
+  ['accept', 'external', ''],
+  ['proof', 'external', 'binding_match fresh_grant identity_match non_admin current_record_unique'],
+  ['proof_clean', 'external', 'proof_socket_closed revoke_correlated'],
+  ['bootstrap', 'B', 'pin_before_http promoted login_complete'],
+  ['page_clean', 'B', 'monitors_armed same_document same_socket identity_match non_admin route_match visible viewport_match layout_match distinct_current proof_absent'],
+  ['retired', 'B', 'backend_retired configuration_complete continuous']
+];
+// S:53 refusal reasons are independent of the positive stage ceiling. A
+// challenge failure requires a Pong stage, which is unreachable under B.
+const reasons = new Set(('binding pin identity grant revocation bootstrap metadata retirement ' +
+  'configuration continuity paint capture upgrade contact deadline transport evidence').split(' '));
+
+function exact(value, fields) {
+  requireEvidence(value && Object.getPrototypeOf(value) === Object.prototype &&
+    Reflect.ownKeys(value).length === Object.keys(fields).length);
+  for (const [k, v] of Object.entries(fields)) {
+    requireEvidence(Object.hasOwn(value, k) && value[k] === v);
+  }
+}
+
+// Validate the closed B projection before retaining any line. Neither this
+// check nor a complete terminal replaces independent replay at the stand.
+function prefixValidator(scope) {
+  const { run, manifest_sha256 } = scope;
+  const bound = { run, manifest_sha256, profile: 'r1-feasibility-v1',
+    max_stage: 'b', evidence_scope: 'b-summary' };
+  exact(scope, bound);
+  requireEvidence(typeof run === 'string' && /^guition-[0-9a-f]{24}$/.test(run) &&
+    typeof manifest_sha256 === 'string' && /^[0-9a-f]{64}$/.test(manifest_sha256));
+  const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+  let index = 0, last = 0, refusal, terminal = false;
+
+  function accept(line) {
+    requireEvidence(!terminal && index <= 128 && !line.includes(13));
+    const text = decoder.decode(line);
+    const row = JSON.parse(text);
+    // The only nested object is facts. Count key tokens before accepting
+    // JSON.parse's collapsed keys, including escaped duplicate spellings.
+    let keys = 0;
+    for (const token of text.matchAll(/"(?:\\.|[^"\\])*"(\s*:)?|-?\d+(?:\.\d+)?(?:[Ee][+-]?\d+)?/g)) {
+      if (token[1]) keys++;
+      else if (token[0][0] !== '"') requireEvidence(/^\d+$/.test(token[0]));
+    }
+    requireEvidence(keys === Object.keys(row).length + (index ? Object.keys(row.facts).length : 0));
+    if (!index) {
+      exact(row, { ...bound, ack: 'scope', role: 'wrapper', input: false });
+    } else {
+      const { at_ns, stage, leg, outcome, reason, facts } = row;
+      exact(row, { ...bound, attempt: index === 1 ? 0 : 1, index, at_ns, stage, leg, outcome, reason, facts });
+      requireEvidence(Number.isSafeInteger(at_ns) && at_ns >= last && (index > 2 || at_ns === 0));
+      if (index === 1) {
+        requireEvidence(stage === 'preflight' && leg === 'external' && outcome === 'ok' && reason === null);
+        exact(facts, { http_bytes: 0, closed: true });
+      } else if (refusal || index === 8) {
+        requireEvidence(stage === 'terminal' && leg === 'external' &&
+          outcome === (refusal ? 'failed' : 'limited') && reason === (refusal || 'boundary'));
+        const { proof_cleanup, legs_closed, contacts_received, contacts_forwarded, dispatches } = facts;
+        exact(facts, { http_101: false, proof_cleanup, legs_closed,
+          contacts_received, contacts_forwarded, dispatches, pongs: 0 });
+        requireEvidence(['complete', 'not_issued', 'uncertain'].includes(proof_cleanup) &&
+          typeof legs_closed === 'boolean');
+        for (const n of [contacts_received, contacts_forwarded, dispatches]) {
+          requireEvidence(Number.isInteger(n) && n >= 0 && n <= 0xffffffff);
+        }
+        terminal = true;
+      } else {
+        const [expected, owner, names] = stages[index - 2];
+        const next = stage === expected && leg === owner;
+        if (outcome === 'failed') {
+          const ongoing = leg === 'B' && stages.slice(3, index - 2).some(([s]) => stage === s);
+          requireEvidence(reasons.has(reason) && (next || ongoing ||
+            (index > 2 && stage === 'close' && leg === 'external')));
+          if (reason === 'metadata') {
+            exact(facts, { ordinal: facts.ordinal, class: facts.class });
+            requireEvidence(leg === 'B' && Number.isInteger(facts.ordinal) && facts.ordinal > 0 &&
+              facts.ordinal <= 0xffffffff && ['info', 'url', 'unknown', 'text', 'empty'].includes(facts.class));
+          } else exact(facts, {});
+          refusal = reason;
+        } else {
+          requireEvidence(next && outcome === 'ok' && reason === null && at_ns < 30_000_000_000);
+          exact(facts, Object.fromEntries(names ? names.split(' ').map(k => [k, true]) : []));
+        }
+      }
+      last = at_ns;
+    }
+    index++;
+  }
+
+  return { accept, get terminal() { return terminal; } };
+}
+
+function createBCustody({ scope, store, source, clock, startupUntil, notify, fail }) {
+  const rows = prefixValidator(scope);
+  const { gateway, bootstrap, writer, supervisor } = source;
+  const owners = [gateway, bootstrap, writer, supervisor];
+  requireEvidence(owners.every(id => id && typeof id === 'object') && new Set(owners).size === 4 &&
+    [store.inspect, store.wasRead, store.read, store.publish, clock.now, clock.at, notify, fail]
+      .every(fn => typeof fn === 'function'));
+  const log = Buffer.alloc(LOG_LIMIT);
+  const reaped = new Set();
+  const faults = new Set();
+  let used = 0, committed = 0, previous = -Infinity;
+  let cut = 'A', until = startupUntil, cancel;
+  let pushing = false, preflightStarted = false;
+  let eof = false, truncated = false, closed = false, disconnected = false;
+
+  function now() {
+    const time = clock.now();
+    requireEvidence(Number.isFinite(time) && time >= previous);
+    previous = time;
+    return time;
+  }
+
+  function send(code) {
+    if (disconnected) return;
+    try {
+      if (notify(Buffer.from(code, 'ascii')) === true) return;
+    } catch { /* The independent loss callback remains available. */ }
+    disconnected = true;
+    custodyLost();
+  }
+
+  function latch(code) {
+    if (faults.has(code)) return;
+    faults.add(code);
+    fail(code);
+    send(code);
+  }
+
+  function disposition(code) {
+    cut = code === 'A' ? 'P' : null;
+    if (!cut) {
+      cancel?.();
+      cancel = null;
+    }
+    send(code);
+  }
+
+  function custodyLost() {
+    latch('C');
+    if (cut) disposition('X');
+  }
+
+  function producerLost() {
+    latch('G');
+    if (cut === 'A') disposition('X');
+    else if (cut === 'P') {
+      try {
+        requireEvidence(store.inspect().equals(log.subarray(0, committed)));
+        disposition('p');
+      } catch { custodyLost(); }
+    }
+  }
+
+  function expire() {
+    if (!cut || closed) return;
+    producerLost();
+    if (cut === 'T') disposition('X');
+  }
+
+  function schedule(deadline) {
+    until = deadline;
+    cancel = clock.at(until, () => {
+      if (!closed && cut && deadline === until) expire();
+    });
+    requireEvidence(typeof cancel === 'function');
+  }
+
+  function publish(code) {
+    try {
+      requireEvidence(store.publish(Buffer.from(log.subarray(0, committed))) === true);
+      if (now() >= until) return expire();
+      disposition(code);
+    } catch { custodyLost(); }
+  }
+
+  function terminalCut() {
+    if (cut !== 'T' || !eof || reaped.size !== 2) return;
+    publish(rows.terminal && !truncated ? 'T' : 't');
+  }
+
+  // These observations come from the supervisor, never the journal or
+  // notification sink. A producer racing the next observation fails closed.
+  function preflight(id) {
+    if (closed) return;
+    if (id !== supervisor || pushing || cut !== 'P' || preflightStarted || faults.size ||
+        store.wasRead() !== true) return custodyLost();
+    if (now() >= until) return expire();
+    preflightStarted = true;
+  }
+
+  function attempt(id, deadline) {
+    if (closed) return;
+    const t = now();
+    if (id !== supervisor || pushing || cut || !preflightStarted || eof || faults.size ||
+        store.wasRead() !== true ||
+        !Number.isFinite(deadline) || deadline <= t || deadline > t + 30000) return custodyLost();
+    cut = 'T';
+    schedule(deadline);
+  }
+
+  function push(id, bytes) {
+    if (closed) return;
+    if (id !== writer || !Buffer.isBuffer(bytes) || pushing || eof || !cut) return producerLost();
+    if (truncated) return;
+    pushing = true;
+    try {
+      for (let i = 0; i < bytes.length; i++) {
+        if (now() >= until) return expire();
+        // Check before the first byte, even in the same chunk as the ack.
+        if (cut === 'P' && !preflightStarted) return producerLost();
+        requireEvidence(cut && used < LOG_LIMIT && used - committed < LINE_LIMIT);
+        log[used++] = bytes[i];
+        if (bytes[i] !== 10) {
+          requireEvidence(used - committed < LINE_LIMIT);
+          continue;
+        }
+        rows.accept(log.subarray(committed, used));
+        committed = used;
+        if (cut === 'A' || cut === 'P') publish(cut);
+        if (faults.has('C')) return;
+      }
+    } catch {
+      // Keep draining ownership of the pipe, never parse past a bad boundary.
+      truncated = true;
+      log.fill(0, committed, used);
+      producerLost();
+    } finally {
+      pushing = false;
+    }
+  }
+
+  function end(id) {
+    if (closed) return;
+    if (id !== writer || eof) return producerLost();
+    eof = true;
+    if (used !== committed || !rows.terminal) {
+      truncated = true;
+      producerLost();
+    }
+    terminalCut();
+  }
+
+  function reap(child, code) {
+    if (closed) return;
+    if ((child !== gateway && child !== bootstrap) || reaped.has(child)) return producerLost();
+    reaped.add(child);
+    // The gateway owns the journal. A zero exit without its terminal is
+    // already a loss; still drain queued bytes and await independent EOF.
+    if (code !== 0 || cut === 'A' || cut === 'P' || (!cut && !eof) ||
+        (child === gateway && !rows.terminal)) producerLost();
+    terminalCut();
+  }
+
+  function fault(id) {
+    if (closed) return;
+    if (id === supervisor) custodyLost();
+    else producerLost();
+  }
+
+  function close(id, checks) {
+    if (closed) return false;
+    if (id !== supervisor || !checks || checks.collected !== true || checks.editorClosed !== true ||
+        checks.panelClosed !== true || cut || !eof || reaped.size !== 2) custodyLost();
+    closed = true;
+    log.fill(0);
+    // Missing producer evidence prevents handoff without implying custody loss.
+    return rows.terminal && faults.size === 0;
+  }
+
+  const start = now();
+  requireEvidence(Number.isFinite(startupUntil) && startupUntil > start && startupUntil <= start + 120000);
+  schedule(startupUntil);
+  return Object.freeze({ preflight, attempt, push, end, reap, fault, close });
+}
+
+module.exports = { leafPin, start, forwardSignals, kiosk, startOwnedBridge,
+  startOwnedPrivateGateway, startOwnedReceiver, createEvidenceStore, createBCustody };

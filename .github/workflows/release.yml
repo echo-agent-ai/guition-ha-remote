@@ -1,0 +1,107 @@
+name: Release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-stable
+  cancel-in-progress: false
+
+jobs:
+  test:
+    if: github.ref == 'refs/heads/main' && github.ref_protected
+    uses: ./.github/workflows/test.yml
+
+  promote:
+    needs: test
+    if: github.ref == 'refs/heads/main' && github.ref_protected && needs.test.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      # Use Git objects directly. Never check out or run candidate code with write access.
+      - name: Tag the tested tree, publish release notes, then advance stable
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: python
+        run: |
+          import base64, json, os, re
+          from urllib.request import Request, urlopen
+
+          source = os.environ["GITHUB_SHA"]
+          base = f'{os.environ["GITHUB_API_URL"]}/repos/{os.environ["GITHUB_REPOSITORY"]}/'
+          headers = {"Authorization": "Bearer " + os.environ["GH_TOKEN"], "Content-Type": "application/json"}
+
+          def api(path, method="GET", **fields):
+              body = json.dumps(fields).encode() if fields else None
+              with urlopen(Request(base + path, body, headers, method=method), timeout=30) as response:
+                  return json.load(response)
+
+          def stable():
+              refs = api("git/matching-refs/heads/stable")
+              return next((r["object"]["sha"] for r in refs if r["ref"] == "refs/heads/stable"), None)
+
+          def check_heads():
+              if stable() != parent or api("git/ref/heads/main")["object"]["sha"] != source:
+                  raise SystemExit("Stale run: stable or main changed")
+
+          def read(path, ref=source):
+              blob = api(f"contents/{path}?ref={ref}")
+              return base64.b64decode(blob["content"]).decode()
+
+          def number(version):
+              if not re.fullmatch(r"(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){2}", version):
+                  raise SystemExit("Expected a numeric major.minor.patch version")
+              return tuple(map(int, version.split(".")))
+
+          if os.environ["GITHUB_REF"] != "refs/heads/main":
+              raise SystemExit("Select main")
+          parent = stable()
+          app = ".candidate/guition_remote/"
+          config = json.loads(read(app + "config.yaml"))
+          version = config["version"]
+          current = number(version)
+          if "image" in config or config["arch"] != ["amd64"]:
+              raise SystemExit("Only amd64 source builds are supported")
+          if parent:
+              previous = json.loads(read("guition_remote/config.yaml", parent))["version"]
+              if current <= number(previous):
+                  raise SystemExit("Version must increase over stable")
+          elif version != "0.1.1":
+              raise SystemExit("First release must be 0.1.1")
+
+          tag = "v" + version
+          for ref in api("git/matching-refs/tags/v"):
+              prior = ref["ref"].removeprefix("refs/tags/v")
+              if re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", prior) and current <= number(prior):
+                  raise SystemExit("Version must exceed all existing release tags")
+          sections = re.split(r"^## ", read(app + "CHANGELOG.md"), flags=re.M)
+          heading, _, notes = sections[1].partition("\n") if len(sections) > 1 else ("", "", "")
+          if heading != version or not notes.strip():
+              raise SystemExit(f"Start the changelog with ## {version} and nonempty notes")
+
+          root = api("git/commits/" + source)["tree"]["sha"]
+          entries = api("git/trees/" + root)["tree"]
+          tree = next(e["sha"] for e in entries if e["path"] == ".candidate" and e["type"] == "tree")
+          check_heads()
+          commit = api("git/commits", "POST", tree=tree, parents=[parent] if parent else [],
+                       message=f"Release {tag} from {source}")["sha"]
+          print(f"{tag}: source {source}, tree {tree}, commit {commit}, prior stable {parent}", flush=True)
+          print("If interrupted, inspect the tag, release and stable. Never move or reuse a tag. "
+                "Only finish manually after verifying the tested tree, unchanged heads and tag, "
+                "publishing the matching notes first, then creating or fast-forwarding stable.", flush=True)
+          api("git/refs", "POST", ref="refs/tags/" + tag, sha=commit)
+          release = api("releases", "POST", tag_name=tag, target_commitish=commit, name=tag, body=notes.strip())
+          if release["draft"] or release["prerelease"] or not release["published_at"] or release["tag_name"] != tag:
+              raise SystemExit("Release not published as expected")
+          if api("git/ref/tags/" + tag)["object"]["sha"] != commit:
+              raise SystemExit("Release tag moved")
+          check_heads()
+          if parent:
+              api("git/refs/heads/stable", "PATCH", sha=commit, force=False)
+          else:
+              api("git/refs", "POST", ref="refs/heads/stable", sha=commit)

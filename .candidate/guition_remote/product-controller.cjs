@@ -1,0 +1,282 @@
+'use strict';
+
+const { validateProductBinding } = require('./product-binding.cjs');
+const { once } = require('node:events');
+const { performance } = require('node:perf_hooks');
+const { install, evaluations, validateResult } = require('./ha-page.cjs');
+
+const origin = 'http://homeassistant:8123';
+const failure = () => Error('product controller rejected');
+
+function exact(value, keys) {
+  return value && Object.getPrototypeOf(value) === Object.prototype &&
+    Reflect.ownKeys(value).length === keys.length &&
+    keys.every(key => Object.hasOwn(value, key));
+}
+
+async function witnessAdapter(original, dashboard, binding) {
+  const page = original.page;
+  if (!page?.evaluateHandle || !page?.on || !page?.off) throw failure();
+  const handle = await page.evaluateHandle(install, {
+    userId: binding.user_id, expectedUrl: origin + binding.dashboard_path
+  });
+  let lost = false, notify;
+  const document = {}, connection = {}, socket = {};
+  const lose = () => { lost = true; notify?.(); };
+  for (const event of ['framenavigated', 'close', 'crash']) page.on(event, lose);
+  const monitor = handle.evaluate(evaluations.monitor).then(lose, lose);
+  async function guard() {
+    if (lost || !dashboard.ready() || await original.verify() !== true || lost)
+      throw failure();
+  }
+  return {
+    watch(onLoss) {
+      if (notify) throw failure();
+      notify = onLoss;
+      if (lost || !dashboard.ready()) lose();
+      return () => { notify = undefined; };
+    },
+    async snapshot() {
+      await guard();
+      const value = await handle.evaluate(evaluations.facts);
+      validateResult('facts', value, binding.user_id, origin + binding.dashboard_path);
+      await guard();
+      return { ...value, document, connection, socket };
+    },
+    async callWS(command) {
+      await guard();
+      const probe = command.type === 'auth/current_user' ? 'user' :
+        command.type === 'auth/refresh_tokens' ? 'records' : null;
+      if (!probe) throw failure();
+      const value = await handle.evaluate(evaluations.read, probe);
+      validateResult(probe, value, binding.user_id, origin + binding.dashboard_path);
+      await guard();
+      return probe === 'records' ?
+        value.map(([id, is_current]) => ({ id, is_current })) : value;
+    },
+    async close() {
+      for (const event of ['framenavigated', 'close', 'crash']) page.off(event, lose);
+      try { await handle.evaluate(evaluations.close); }
+      finally {
+        await monitor;
+        await handle.dispose();
+      }
+    }
+  };
+}
+
+// This is the stock bridge's existing newline-delimited browser IPC socket.
+// The display-only owner never starts the stock browser controller, writes
+// credentials to Chromium, or acknowledges configuration on the native wire.
+function createProductController({ socket, binding, dashboard, original, authenticate,
+  currentBinding = () => binding, now = () => performance.now(),
+  createWitness = () => witnessAdapter(original, dashboard, binding),
+  attempt, onLoss, onConfigured = () => {} }) {
+  validateProductBinding(binding);
+  if (!socket?.on || !socket?.write || !socket?.destroy ||
+      typeof dashboard?.ready !== 'function' || typeof dashboard?.check !== 'function' ||
+      typeof original?.verify !== 'function' || typeof authenticate !== 'function' ||
+       typeof currentBinding !== 'function' || typeof now !== 'function' ||
+       typeof createWitness !== 'function' ||
+       attempt?.binding !== binding || typeof attempt.active !== 'function' ||
+       typeof attempt.verified !== 'function' || typeof attempt.watch !== 'function' ||
+        typeof onLoss !== 'function' || typeof onConfigured !== 'function') throw failure();
+  const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+  const controller = new AbortController();
+  let buffer = Buffer.alloc(0), state = 'auth', stopped = false, faulted = false;
+  let lastStage = 'waiting';
+  let pending, password, queued, timer, until, responseWritten = false, unwatch;
+  let retirement, finishRetirement, retiringPanel;
+  function fault() {
+    if (stopped || faulted) return;
+    faulted = true;
+    finishRetirement?.();
+    clearTimeout(timer);
+    controller.abort();
+    password = undefined;
+    queued = undefined;
+    buffer = Buffer.alloc(0);
+    socket.destroy();
+    onLoss();
+  }
+  function sameBinding() {
+    try {
+      const current = validateProductBinding(currentBinding());
+      return Object.keys(binding).every(key => current[key] === binding[key]);
+    } catch { return false; }
+  }
+  function timely() {
+    const time = now();
+    return Number.isFinite(time) && time < until;
+  }
+  async function current() {
+    if (stopped || faulted || !attempt.active() || !timely() || !sameBinding() || !dashboard.ready() ||
+        await original.verify() !== true || await dashboard.check() !== true ||
+        !dashboard.ready() || stopped || faulted || !attempt.active() ||
+        !timely() || !sameBinding() || await original.verify() !== true ||
+        stopped || faulted || !attempt.active())
+      throw failure();
+  }
+  async function processRecord(record) {
+    lastStage = state === 'auth' ? 'request' : 'configure';
+    if (state === 'auth') {
+      const keys = Object.hasOwn(record, 'base') ?
+        ['type', 'req', 'base', 'user', 'pass'] : ['type', 'req', 'user', 'pass'];
+      if (!exact(record, keys) || record.type !== 'auth_check' ||
+          !Number.isSafeInteger(record.req) || record.req < 1 ||
+          (record.base !== undefined && record.base !== origin) ||
+          record.user !== binding.login || typeof record.pass !== 'string' ||
+          !record.pass || !record.pass.isWellFormed() || Buffer.byteLength(record.pass) > 1024 ||
+          !attempt.active() || !sameBinding() || !dashboard.ready())
+        throw failure();
+      until = now() + 30000;
+      if (!Number.isFinite(until) || !timely()) throw failure();
+      timer = setTimeout(fault, 30000);
+      state = 'authenticating';
+      lastStage = 'proof';
+      const proof = await authenticate({
+        username: record.user, password: record.pass, signal: controller.signal
+      });
+      if (!proof || typeof proof.discard !== 'function' ||
+          typeof proof.witness !== 'function') throw failure();
+      // The proof grant has already been revoked. This kiosk uses its own
+      // existing HA session, so compare the same provisioned user through
+      // dashboard.check(), not the proof grant's distinct refresh-record ID.
+      let pageWitness;
+      try {
+        lastStage = 'page-witness';
+        pageWitness = await createWitness();
+        if (await proof.witness(pageWitness) !== true) throw failure();
+        await current();
+      } finally {
+        proof.discard();
+        await pageWitness?.close();
+      }
+       if (faulted || stopped || !attempt.active() || !timely() || socket.destroyed)
+         throw failure();
+      password = record.pass;
+      lastStage = 'response';
+      const response = Buffer.from(JSON.stringify({
+        type: 'auth_result', req: record.req, ok: true
+      }) + '\n');
+      responseWritten = true;
+      await new Promise((resolve, reject) => {
+        socket.write(response, error => error ? reject(failure()) : resolve());
+      });
+       if (faulted || stopped || !attempt.active() || !timely() || socket.destroyed)
+         throw failure();
+      state = 'configure';
+      lastStage = 'await-configure';
+      return;
+    }
+    if (state !== 'configure' || !exact(record, ['type', 'w', 'h', 'id', 'user', 'pass']) ||
+         record.type !== 'configure' || record.w !== 1280 || record.h !== 800 ||
+         record.id !== binding.panel_id || record.user !== binding.login ||
+         record.pass !== password || !attempt.verified()) throw failure();
+    await current();
+    if (!attempt.verified() || stopped || faulted) throw failure();
+    password = undefined;
+    state = 'configured';
+    lastStage = 'configured';
+    clearTimeout(timer);
+    if (onConfigured() !== undefined) throw failure();
+  }
+  function input(chunk) {
+    if (faulted || stopped) return;
+    try {
+      if (state === 'retired' || !Buffer.isBuffer(chunk) || !chunk.length ||
+          buffer.length + chunk.length > 4096)
+        throw failure();
+      buffer = Buffer.concat([buffer, chunk]);
+      const at = buffer.indexOf(10);
+      if (at < 0) return;
+      if (at === 0 || at !== buffer.length - 1 || buffer.includes(13))
+        throw failure();
+      const text = decoder.decode(buffer.subarray(0, at));
+      buffer = Buffer.alloc(0);
+      const record = JSON.parse(text);
+      let keys = 0;
+      for (const token of text.matchAll(/"(?:[^"\\]|\\.)*"(\s*:)?/g)) if (token[1]) keys++;
+      if (!record || Object.getPrototypeOf(record) !== Object.prototype ||
+          keys !== Reflect.ownKeys(record).length) throw failure();
+      if (state === 'retiring') {
+        if (!timely() || !exact(record, ['type', 'pointer']) ||
+            record.type !== 'touch_cancel' || record.pointer !== retiringPanel) throw failure();
+        state = 'retired';
+        clearTimeout(timer);
+        finishRetirement();
+        return;
+      }
+      if (pending) {
+        if (state !== 'authenticating' || !responseWritten || queued ||
+            record.type !== 'configure') throw failure();
+        queued = record;
+        return;
+      }
+      pending = processRecord(record).then(async () => {
+        if (queued) {
+          const next = queued;
+          queued = undefined;
+          await processRecord(next);
+        }
+      }).catch(fault).finally(() => { pending = undefined; });
+    } catch { fault(); }
+  }
+  socket.on('data', input);
+  socket.on('error', fault);
+  socket.on('end', fault);
+  socket.on('close', fault);
+  unwatch = attempt.watch(fault);
+  if (typeof unwatch !== 'function') throw failure();
+  return Object.freeze({
+    stage: () => lastStage,
+    configured: () => {
+      if (!stopped && !faulted && state === 'configured' &&
+          (!sameBinding() || !attempt.verified())) fault();
+      return !stopped && !faulted && state === 'configured' &&
+        attempt.verified() && dashboard.ready();
+    },
+    armRetirement(panel) {
+      if (stopped || faulted || state !== 'configured' || pending || buffer.length ||
+          socket.destroyed || socket.readableEnded || socket.readableLength > 0 ||
+          !Number.isInteger(panel) || panel < 1 || panel > 0xffffffff) throw failure();
+      // The bridge sends removal even without a touch. This is not a CDP cancel.
+      // TERM clears the launcher's recovery timer, so bound this join separately.
+      until = now() + 5000;
+      if (!Number.isFinite(until)) throw failure();
+      state = 'retiring';
+      retiringPanel = panel;
+      retirement = new Promise(resolve => { finishRetirement = resolve; });
+      timer = setTimeout(fault, 5000);
+    },
+    async close() {
+      // The notice or a fault can precede this join while input drains.
+      if (retirement) await retirement;
+      if (stopped) return;
+      const refused = retirement && (faulted || state !== 'retired' ||
+        socket.destroyed || socket.readableEnded || socket.readableLength > 0);
+      stopped = true;
+      unwatch();
+      clearTimeout(timer);
+      controller.abort();
+      password = undefined;
+      queued = undefined;
+      buffer = Buffer.alloc(0);
+      socket.off('data', input);
+      socket.off('error', fault);
+      socket.off('end', fault);
+      socket.off('close', fault);
+      const closed = retirement && !refused && once(socket, 'close');
+      socket.destroy();
+      if (closed) {
+        const [hadError] = await closed;
+        if (hadError) throw failure();
+      } else {
+        await pending;
+        if (refused) throw failure();
+      }
+    }
+  });
+}
+
+module.exports = { createProductController, witnessAdapter };
