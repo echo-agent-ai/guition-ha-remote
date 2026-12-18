@@ -1,0 +1,31 @@
+{
+  "name": "Guition Remote Dashboard",
+  "version": "0.1.1",
+  "slug": "guition_remote",
+  "description": "Native 1280x800 HA renderer for the original Guition JC8012P4A1",
+  "arch": ["amd64"],
+  "startup": "application",
+  "boot": "manual",
+  "ingress": true,
+  "ingress_port": 8099,
+  "panel_admin": true,
+  "backup_exclude": ["guition-panel-profile"],
+  "init": false,
+  "auth_api": true,
+  "hassio_api": true,
+  "homeassistant_api": true,
+  "ports": {"3000/tcp": 3000},
+  "ports_description": {"3000/tcp": "Panel WSS"},
+  "options": {
+    "setup": false
+  },
+  "schema": {
+    "setup": "bool",
+    "browser_origin": "str?",
+    "remote_host": "str",
+    "panel_id": "str",
+    "login": "str",
+    "user_id": "str",
+    "dashboard_path": "str"
+  }
+}
