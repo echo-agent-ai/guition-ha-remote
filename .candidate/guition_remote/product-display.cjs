@@ -39,7 +39,7 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
        typeof original.touchCancel !== 'function')) throw Error('product display rejected');
   let stopped = false, faulted = false, full = false, frozen = false, frame;
   let expectedClose = false, receiverClosed = false, receiverRetired = false;
-  let phase = 'setup';
+  let phase = 'setup', admissionFailure;
   let firstFailure, prepareFailure, pongCompleted = false, renewalUntil;
   let terminalCheck, settleTerminal;
   let backing;
@@ -99,7 +99,7 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
     } catch { fault(); }
     signalReady();
   }
-  function fault(code, verifiedClose = false) {
+  function fault(code, verifiedClose = false, detail) {
     if (stopped || faulted) return;
     firstFailure = codes.has(code) ? code :
       codes.has(prepareFailure) ? prepareFailure : 'product-refused';
@@ -115,12 +115,16 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
     external?.destroy();
     signalReady();
     settleTerminal?.(verifiedClose);
-    onLoss(firstFailure, verifiedClose);
+    // Keep the existing retirement decision independent of diagnostic detail.
+    onLoss(firstFailure, verifiedClose, firstFailure === 'product-refused' ? detail : undefined);
   }
   function publicLoss(reason) {
     if (stopped || faulted) return;
     if (expectedClose) return finishReceiver();
-    if (reason !== 'transport-closed') return fault('product-refused');
+    if (reason !== 'transport-closed') {
+      const detail = phase === 'public-101' ? 'upgrade-refused' : 'websocket-refused';
+      return fault('product-refused', false, reason === 'public_transport' ? detail : undefined);
+    }
     if (!input || confirmations !== 1 || !pongCompleted) return fault('transport-closed');
     if (external.errored || external.readableLength !== 0) return fault('product-refused');
     // Pong 2 reached the wire, but its continuity check still owns the original
@@ -247,6 +251,7 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
         socket.isSessionReused?.() !== false || socket.destroyed)
       throw Error('product display rejected');
     external = socket;
+    if (lan) phase = 'receiver-request';
     const reader = requestReader({ authority: lan ? remoteHost + ':3000' : '127.0.0.1:3000',
       panelId: binding.panel_id, username: binding.login });
     socket.on('error', receiverGone);
@@ -261,8 +266,8 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
         if (!submission) return;
         phase = 'receiver-request';
         socket.removeListener('readable', readRequest);
-        pending = admit(submission).catch(() => fault());
-      } catch { fault(); }
+        pending = admit(submission).catch(() => fault(undefined, false, admissionFailure));
+      } catch { fault(undefined, false, 'request-refused'); }
     }
     socket.on('readable', readRequest);
   }
@@ -270,27 +275,41 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
     let proof, witness;
     try {
       phase = 'receiver-proof';
-      if ((!onAuthenticatedRequest && !attempt()?.active()) ||
-          !dashboard.ready() || controller.signal.aborted)
+      if (!onAuthenticatedRequest && !attempt()?.active()) throw Error();
+      if (!dashboard.ready()) {
+        admissionFailure = 'dashboard-refused';
         throw Error();
+      }
+      if (controller.signal.aborted) throw Error();
+      admissionFailure = 'auth-refused';
       proof = await authenticate({ username: submission.username,
         password: submission.password, signal: controller.signal });
       if (typeof proof?.witness !== 'function' || typeof proof.discard !== 'function')
         throw Error();
+      if (lan) phase = 'receiver-witness';
+      admissionFailure = 'witness-refused';
       witness = await createWitness();
       if (await proof.witness(witness) !== true) throw Error();
+      admissionFailure = 'proof-cleanup';
     } finally {
       proof?.discard();
       await witness?.close();
     }
     if (stopped || faulted) throw Error();
-    if (onAuthenticatedRequest) await onAuthenticatedRequest(submission.password);
+    if (onAuthenticatedRequest) {
+      if (lan) phase = 'private-open';
+      admissionFailure = 'private-open-refused';
+      await onAuthenticatedRequest(submission.password);
+      if (lan && phase === 'private-open') phase = 'await-frame';
+    }
     if (stopped || faulted) throw Error();
+    admissionFailure = undefined;
     await awaitReady();
     phase = 'receiver-screen';
     await prepare();
-    if (!live() || external.readableLength !== 0 ||
-        external.readableFlowing === true) throw Error();
+    if (!live()) throw Error();
+    admissionFailure = 'upgrade-refused';
+    if (external.readableLength !== 0 || external.readableFlowing === true) throw Error();
     clearTimeout(timer);
     const firstLease = { phase: 'pending', credited: false };
     const deadline = clock.now() + 30000;
@@ -356,6 +375,7 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
     });
     // The upgrade now owns terminal classification, including partial ingress.
     // An earlier raw listener would preempt its protocol refusal on the same EOF.
+    admissionFailure = undefined;
     external.off('error', receiverGone);
     external.off('end', receiverGone);
     external.off('close', receiverGone);
@@ -392,7 +412,7 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
   }
   return Object.freeze({ onNative, onConfigured: signalReady, accept, prepare, close,
     allowReceiverClose, receiverStopped: () => receiverRetired,
-    frame: () => frame, stage: () => firstFailure ?? phase, baseline: () => baseline.slice(),
+    frame: () => frame, phase: () => phase, stage: () => firstFailure ?? phase, baseline: () => baseline.slice(),
     updates: () => updates.slice(), live: () => !terminalCheck && live(),
     get terminalCheck() { return terminalCheck; } });
 }
