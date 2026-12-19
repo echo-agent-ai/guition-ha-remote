@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.4
+
+- After `guition kiosk ready`, the App now logs the first failure that forces it to stop as `guition kiosk failure:`. This helps diagnose unexpected stops but does not fix them.
+- Update the installed App in place to keep your settings and browser profile. See **Documentation** for what to share if the App stops.
+
 ## 0.1.3
 
 - Updated the setup guide with copyable YAML and instructions for matching the host port to the panel firmware.

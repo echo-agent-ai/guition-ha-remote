@@ -84,6 +84,12 @@ In **Log**, use the latest line from the failed start:
 | `guition startup rejected: tls` | Certificate creation or verification failed. Do not replace the trusted fingerprint without investigating. |
 | `guition startup rejected: kiosk` | Browser or setup listener startup failed. Check internal Core availability and administrator-only Ingress. |
 
+### If the App stops after `guition kiosk ready`
+
+In **Settings → Apps → Guition Remote Dashboard → Log**, find `guition kiosk ready` for the affected run. Look below it for `guition kiosk failure:`. Starting in 0.1.4, this line reports the first failure that forced the App to stop. An abrupt stop may leave no line.
+
+Share only the `guition kiosk failure:` line, if present, and **Info → Current version**. Keep the rest of the log and your settings private.
+
 ## Pair separately obtained firmware
 
 After both checks pass, paste this into `secrets.yaml` beside your private ESPHome configuration, **not into App options**. Replace every `REPLACE_…` value. Keep secrets and built images private.

@@ -370,6 +370,38 @@ function createAppScratch() {
   };
 }
 
+// Return literals only. Never stringify a thrown error, request or peer value.
+function fixed(value, allowed) {
+  return allowed.find(label => label === value) ?? 'unknown';
+}
+
+function kioskFailure(component, reason, phase, stage, confirmations, elapsed) {
+  const origin = fixed(component, ['display', 'private', 'renderer', 'dashboard', 'bridge',
+    'controller', 'listener', 'recovery']);
+  const current = fixed(phase, ['setup', 'receiver-request', 'receiver-proof', 'receiver-witness',
+    'private-open', 'await-frame', 'native-stream', 'native-limit', 'native-covered', 'native-parse',
+    'receiver-screen', 'public-101', 'public-admitted', 'baseline-written', 'renewal-check',
+    'post-pong-check', 'confirmed-1', 'confirmed-2', 'renewed', 'receiver-stopped', 'recovering']);
+  const controller = fixed(stage, ['waiting', 'request', 'proof', 'page-witness', 'response',
+    'await-configure', 'configure', 'configured']);
+  const cause = fixed(reason, ['request-refused', 'auth-refused', 'witness-refused', 'proof-cleanup',
+    'private-open-refused', 'upgrade-refused', 'websocket-refused', 'transport-closed',
+    'dashboard-refused', 'identity-refused', 'screen-refused', 'screen-changed', 'screen-mismatch',
+    'screen-backing', 'screen-format', 'deadline-pre-pong', 'deadline-post-pong', 'native-parse',
+    'native-queue', 'input-refused', 'product-refused', 'product-native', 'product-tls-connect',
+    'product-tls-eof', 'product-tls-pin', 'product-tls-timeout', 'product-upgrade-timeout',
+    'product-upgrade-write', 'product-upgrade-header', 'product-upgrade-transport',
+    'product-upgrade-eof', 'product-upgrade-closed', 'product-upgrade-http-400',
+    'product-upgrade-http-401', 'product-upgrade-http-403', 'product-upgrade-http-404',
+    'product-upgrade-http-429', 'product-upgrade-http-500', 'product-upgrade-http-502',
+    'product-upgrade-http-503', 'product-upgrade-http-other', 'renderer-lost', 'dashboard-lost',
+    'bridge-lost', 'controller-lost', 'listener-lost', 'retirement-failed', 'rearm-failed',
+    'recovery-timeout']);
+  const bounded = n => Number.isFinite(n) ? Math.min(0xffffffff, Math.max(0, Math.floor(n))) : 0;
+  return `guition kiosk failure: source=${origin} phase=${current} reason=${cause}` +
+    ` controller=${controller} pongs=${bounded(confirmations)} elapsed_ms=${bounded(elapsed)}`;
+}
+
 async function kiosk(env, optionsText, ports) {
   // An explicit standalone entry point; the bridge is opt-in and loopback-only.
   childEnv(env, optionsText);
@@ -423,6 +455,7 @@ async function kiosk(env, optionsText, ports) {
   // independently of auth request IDs and the browser touch pointer.
   let panelNumber = 1;
   let setupOwner, resolveSetup, cancelled = false;
+  let readyAt, diagnosticsClosed = false;
   let timer, stopping, kioskStartup, bridgeStartup, controllerStartup, gatewayStartup,
     receiverStartup, confirmations = 0, generation, initialGeneration, recovering,
     rearm, recoveryTimer, returnTimer;
@@ -433,7 +466,7 @@ async function kiosk(env, optionsText, ports) {
   async function startPanel() {
     if (setupOnly) throw Error('setup cannot start panel');
     bridgeStartup = Promise.resolve(startBridge({ display: owned.display, socket,
-      onLoss: fatal }));
+      onLoss: () => fatal('bridge', 'bridge-lost') }));
     bridge = await bridgeStartup;
     scratch?.bridgeReady();
     if (stopping || owned.loss() || (persistent && !dashboard.ready()))
@@ -520,34 +553,45 @@ async function kiosk(env, optionsText, ports) {
       }
       clearTimeout(timer);
       await startPanel();
-      if (!stopping) announce('guition kiosk ready');
+      if (!stopping) {
+        announce('guition kiosk ready');
+        if (supervisedScratch && remoteHost !== undefined) readyAt = performance.now();
+      }
     }
     schedule();
   }
-  function fatal() {
+  function fatal(component, reason) {
+    if (readyAt !== undefined && !diagnosticsClosed) {
+      diagnosticsClosed = true;
+      try {
+        const phase = recovering && !generation ? 'recovering' : productDisplay?.phase?.();
+        console.error(kioskFailure(component, reason, phase, controller?.stage?.(),
+          confirmations, performance.now() - readyAt));
+      } catch { /* Reporting cannot prevent shutdown. */ }
+    }
     stop(true).catch(() => { source.exitCode = 1; });
   }
   function current(owner) {
     return !stopping && generation === owner && !owned.loss();
   }
-  function receiverLoss(owner, reason, verifiedClose = false) {
+  function receiverLoss(owner, reason, verifiedClose = false, detail) {
     if (!current(owner)) return;
     // A verified terminal Pong 2 permits retirement, never a live input lease.
     const confirmed = confirmations >= 2 || (confirmations === 1 && verifiedClose === true);
     if (!interactive || !confirmed || reason !== 'transport-closed')
-      return fatal();
+      return fatal('display', reason === 'product-refused' ? detail ?? reason : reason);
     confirmations = 0;
     recovering = true;
     generation = null;
     clearTimeout(recoveryTimer);
-    recoveryTimer = setTimeout(fatal, 30000);
+    recoveryTimer = setTimeout(() => fatal('recovery', 'recovery-timeout'), 30000);
     // Withdraw the old generation synchronously; no callback from it can
     // grant a lease or terminate the replacement.
     const old = { attempt, productDisplay, receiver, controller };
     try {
       old.controller.armRetirement(panelNumber);
       old.attempt.close();
-    } catch { return fatal(); }
+    } catch { return fatal('recovery', 'retirement-failed'); }
     rearm = (async () => {
       try {
         if (await old.productDisplay.close() !== true) throw Error();
@@ -563,7 +607,7 @@ async function kiosk(env, optionsText, ports) {
         confirmations = 0;
         await startGeneration(next, true);
         if (!stopping && !current(next)) throw Error();
-      } catch { fatal(); }
+      } catch { fatal('recovery', generation ? 'rearm-failed' : 'retirement-failed'); }
       finally { rearm = undefined; }
     })();
   }
@@ -596,7 +640,7 @@ async function kiosk(env, optionsText, ports) {
         await owner.attempt.open(password);
         if (!current(owner)) throw Error();
       } } : {}),
-      onLoss: (reason, verifiedClose) => receiverLoss(owner, reason, verifiedClose)
+      onLoss: (reason, verifiedClose, detail) => receiverLoss(owner, reason, verifiedClose, detail)
     });
     owner.productDisplay = productDisplay;
     attempt = beginAttempt({ binding: productBinding,
@@ -607,7 +651,7 @@ async function kiosk(env, optionsText, ports) {
             ['product-upgrade-closed', 'product-upgrade-eof',
               'product-upgrade-transport'].includes(reason))
           receiverLoss(owner, 'transport-closed');
-        else fatal();
+        else fatal('private', reason);
       } });
     owner.attempt = attempt;
     if (!current(owner)) throw Error('product attempt rejected');
@@ -615,7 +659,7 @@ async function kiosk(env, optionsText, ports) {
       binding: productBinding, dashboard, original: owned.original,
       currentBinding: readBinding, attempt,
       onConfigured: () => { if (current(owner)) owner.productDisplay.onConfigured(); },
-      onLoss: () => { if (current(owner)) fatal(); } }));
+      onLoss: () => { if (current(owner)) fatal('controller', 'controller-lost'); } }));
     controller = await controllerStartup;
     owner.controller = controller;
     if (fresh && stopping) return;
@@ -626,13 +670,14 @@ async function kiosk(env, optionsText, ports) {
       if (!current(owner)) throw Error('gateway startup rejected');
     }
     receiverStartup = Promise.resolve(startReceiver({ owner: productDisplay, [panelHost]: remoteHost,
-      onLoss: () => { if (current(owner)) fatal(); } }));
+      onLoss: () => { if (current(owner)) fatal('listener', 'listener-lost'); } }));
     receiver = await receiverStartup;
     owner.receiver = receiver;
     if (fresh && stopping) return;
     if (!current(owner)) throw Error('product receiver rejected');
   }
   function stop(failed = false, enrolled = false) {
+    diagnosticsClosed = true;
     if (!enrolled) cancelled = true;
     if (failed) source.exitCode = 1;
     if (!stopping) stopping = (async () => {
@@ -695,9 +740,10 @@ async function kiosk(env, optionsText, ports) {
       directory, attach: !!productBinding,
       ...(persistent ? { persistentPanelUserId: productBinding.user_id } :
         { profile: base + '/chromium' }),
-      onLoss: () => { console.error('guition kiosk lost'); stop(true).catch(() => {
-        source.exitCode = 1;
-      }); }
+      onLoss: () => {
+        if (readyAt === undefined) console.error('guition kiosk lost');
+        fatal('renderer', 'renderer-lost');
+      }
     }));
     owned = await kioskStartup;
     if (stopping || owned.loss()) throw Error('kiosk startup rejected');
@@ -706,7 +752,7 @@ async function kiosk(env, optionsText, ports) {
       if (setupOnly) return await startSetup();
       dashboard = makeProductPage({ original: owned.original, binding: productBinding,
         origin,
-        onLoss: () => { stop(true).catch(() => { source.exitCode = 1; }); } });
+        onLoss: () => fatal('dashboard', 'dashboard-lost') });
       if (persistent) awaitPanelLogin();
       else {
         dashboard.start();
