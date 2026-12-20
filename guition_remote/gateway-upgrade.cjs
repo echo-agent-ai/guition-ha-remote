@@ -391,6 +391,10 @@ function publicIngress(stream, socket, hooks, fail, transportLost) {
   return { ping, clean: () => used === 0 };
 }
 
+function report(hooks, kind, value) {
+  try { hooks.observe?.(kind, value); } catch { /* Never interrupt transport handling. */ }
+}
+
 // Interactive profile only. Keep the display-only Ping parser unchanged.
 // Frame boundaries are independent of TCP read boundaries; never hand ws a
 // partial contact or buffer more than one bounded frame here.
@@ -428,6 +432,7 @@ function interactiveIngress(stream, socket, hooks, fail, transportLost) {
           if (size === 26) {
             receivedAt = hooks.now();
             check(Number.isFinite(receivedAt));
+            report(hooks, 'ping-frame', receivedAt);
           }
           socket.push(Buffer.from(frame.subarray(0, size)));
           used = size = 0;
@@ -463,21 +468,35 @@ function openPublic(ws, stream, key, F, hooks, taps) {
     socket?.destroy();
     stream.destroy();
   }
-  function fail() {
+  // Node may expose queued EOF or a stream error to readable() before
+  // delivering the corresponding event. Observe it before abort destroys both ends.
+  function observeLoss(event, source) {
+    try {
+      if (!hooks.observe) return;
+      if (event) return report(hooks, event, source);
+      if (stream.errored) return report(hooks, 'error', 'stream');
+      if (stream.readableEnded || stream._readableState?.ended) return report(hooks, 'end', 'stream');
+      if (stream.destroyed) return report(hooks, 'close', 'stream');
+      report(hooks, 'shutdown', 'upgrade');
+    } catch { /* Even an unavailable stream must be aborted. */ }
+  }
+  function fail(event, source) {
     if (stopped) return;
+    observeLoss(event, source);
     abort();
     hooks.fail('public_transport');
   }
-  function transportLost() {
+  function transportLost(event) {
     if (stopped) return;
-    if (!ingressClean()) return fail();
+    if (!ingressClean()) return fail(event, 'stream');
+    observeLoss(event, 'stream');
     abort();
     hooks.fail('transport-closed');
   }
   try {
-    stream.on('error', transportLost);
-    stream.on('end', transportLost);
-    stream.on('close', transportLost);
+    stream.on('error', () => transportLost('error'));
+    stream.on('end', () => transportLost('end'));
+    stream.on('close', () => transportLost('close'));
     check(validKey(key) && Number.isInteger(F) && F >= 0 && F <= 0xffffffff);
     check(live(stream) && queued(stream) === 0);
     const server = new ws.WebSocketServer({
@@ -506,16 +525,16 @@ function openPublic(ws, stream, key, F, hooks, taps) {
         } catch { done(failure()); }
       }
     });
-    socket.on('error', fail);
-    socket.on('close', fail);
+    socket.on('error', () => fail('error', 'socket'));
+    socket.on('close', () => fail('close', 'socket'));
     server.once('headers', lines => lines.push(headers[4]));
     const req = { method: 'GET', url: '/', headers: {
       upgrade: 'websocket', connection: 'Upgrade', 'sec-websocket-key': key, 'sec-websocket-version': '13'
     } };
     server.handleUpgrade(req, socket, Buffer.alloc(0), accepted => {
       peer = accepted;
-      peer.on('error', fail);
-      peer.on('close', fail);
+      peer.on('error', () => fail('error', 'websocket'));
+      peer.on('close', () => fail('close', 'websocket'));
       const ingress = typeof hooks.contact === 'function' ?
         interactiveIngress(stream, socket, hooks, fail, transportLost) :
         publicIngress(stream, socket, hooks, fail, transportLost);
@@ -543,7 +562,13 @@ function openPublic(ws, stream, key, F, hooks, taps) {
           (pong ? bytes.length === 20 : bytes.length > 0 && bytes.length <= MAX_READ));
         pending = resolve;
         const done = error => {
-          if (error || stopped || !live(stream)) fail();
+          // A queued EOF can revoke the connection after a successful write.
+          if (!error && !stopped && pending === resolve) {
+            if (pong) report(hooks, 'pong-written');
+            else report(hooks, 'binary-written', bytes.length);
+          }
+          if (error) fail('error', 'write');
+          else if (stopped || !live(stream)) fail();
           pending = null;
           resolve(!stopped);
         };

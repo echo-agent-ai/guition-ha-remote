@@ -1,6 +1,6 @@
 'use strict';
 
-function challenge({ clock, admitUntil, check, writePong, onLease, fail }) {
+function challenge({ clock, admitUntil, check, writePong, onLease, fail, onValidated }) {
   let deadline = admitUntil;
   let lastTime = -Infinity;
   let readyAt = null;
@@ -78,6 +78,9 @@ function challenge({ clock, admitUntil, check, writePong, onLease, fail }) {
     }
     pending = true;
     const seq = expected;
+    if (seq === 2) {
+      try { onValidated?.(seq, receivedAt); } catch { /* Observation grants no lease. */ }
+    }
     const cut = receivedAt + 2000;
     const until = Math.min(cut, deadline);
     try {

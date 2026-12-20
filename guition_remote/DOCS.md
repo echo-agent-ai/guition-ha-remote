@@ -86,9 +86,19 @@ In **Log**, use the latest line from the failed start:
 
 ### If the App stops after `guition kiosk ready`
 
-In **Settings → Apps → Guition Remote Dashboard → Log**, find `guition kiosk ready` for the affected run. Look below it for `guition kiosk failure:`. Starting in 0.1.4, this line reports the first failure that forced the App to stop. An abrupt stop may leave no line.
+In **Settings → Apps → Guition Remote Dashboard → Log**, find `guition kiosk ready` for the affected run. **Share only the first `guition kiosk failure:` line after it**, if present. An abrupt stop may leave no line. Keep the rest of the log and your settings private.
 
-Share only the `guition kiosk failure:` line, if present, and **Info → Current version**. Keep the rest of the log and your settings private.
+In 0.1.5, `elapsed_ms` still measures time since the App was ready. The new fields describe one display connection. Their clock starts when the App finishes writing its first Pong reply (Pong 1).
+
+| Field | What the App observed |
+|---|---|
+| `pong1_age_ms` | Milliseconds from Pong 1 to failure. |
+| `update_messages`, `update_bytes` | Outgoing screen updates the App finished writing after Pong 1 and their total payload bytes. These counts exclude the initial image and do not confirm panel receipt. |
+| `ping2_seen_ms` | Milliseconds to the first complete frame that could be Ping 2, before validation. |
+| `ping2_valid_ms` | Milliseconds from Pong 1 to Ping 2’s arrival if it passed the initial sequence-2 checks. This does not confirm a second Pong. |
+| `first_event`, `event_source`, `direction`, `event_ms` | The first close, error or local shutdown trigger, where the App observed it, its apparent direction and when it happened in milliseconds. These observations alone cannot establish the cause. |
+
+`0` is a measured value. `none` means the App saw no matching event, `unknown` means it could not tell, and `unavailable` means there was no completed Pong 1 to measure from.
 
 ## Pair separately obtained firmware
 
@@ -110,6 +120,7 @@ Use original credentials, not URL-encoded text. The panel username and password 
 
 ## Updates and rollback
 
+- **Updating to 0.1.5?** Update the App in place. Leave `setup: false` if enrolled and keep the current panel firmware. This release adds diagnostics only.
 - Keep the `#stable` repository, saved settings and browser profile. Do not uninstall. In **Settings → Apps**, select **↻ Check for updates**. Open **Guition Remote Dashboard → Info → Update** if offered. Review the changelog, select **Update** again and wait for the source build. Verify **Current version** matches the update you selected. If enrolled, keep `setup` off and repeat both normal starts.
 - The App requests backup exclusion for its browser profile. If login is revoked or a restore lacks the profile, enroll the same account again. Investigate unexpected certificate changes. After confirmed replacement, repeat enrollment and update the pin. Rebuild and reflash privately if the pin or password changes.
 - **Roll back:** stop the repository App, disable automatic start and remove its port mapping. Restore the previous configuration and restart only the previous App if applicable. If flashed, restore the matching known-good panel image and verify the previous dashboard and touch.

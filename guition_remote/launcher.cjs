@@ -375,7 +375,7 @@ function fixed(value, allowed) {
   return allowed.find(label => label === value) ?? 'unknown';
 }
 
-function kioskFailure(component, reason, phase, stage, confirmations, elapsed) {
+function kioskFailure(component, reason, phase, stage, confirmations, elapsed, now, observations = {}) {
   const origin = fixed(component, ['display', 'private', 'renderer', 'dashboard', 'bridge',
     'controller', 'listener', 'recovery']);
   const current = fixed(phase, ['setup', 'receiver-request', 'receiver-proof', 'receiver-witness',
@@ -398,8 +398,22 @@ function kioskFailure(component, reason, phase, stage, confirmations, elapsed) {
     'bridge-lost', 'controller-lost', 'listener-lost', 'retirement-failed', 'rearm-failed',
     'recovery-timeout']);
   const bounded = n => Number.isFinite(n) ? Math.min(0xffffffff, Math.max(0, Math.floor(n))) : 0;
+  const { pong1, messages, bytesWritten, seen, valid, firstEvent } = observations;
+  const measure = n => !Number.isFinite(pong1) ? 'unavailable' :
+    Number.isFinite(n) && n >= 0 ? bounded(n) : 'unknown';
+  const offset = at => at === undefined && Number.isFinite(pong1) ? 'none' :
+    measure(Number.isFinite(at) && Number.isFinite(pong1) ? at - pong1 : NaN);
+  // An owner failure is itself the local shutdown trigger when no earlier
+  // stream or display event was observed. A close/error alone gives no direction.
+  const event = firstEvent ? fixed(firstEvent.kind, ['end', 'error', 'close', 'shutdown']) : 'shutdown';
+  const source = firstEvent ? fixed(firstEvent.source,
+    ['stream', 'socket', 'websocket', 'write', 'upgrade', 'display']) : origin;
+  const direction = event === 'end' ? 'inbound' : event === 'shutdown' ? 'local' : 'unknown';
   return `guition kiosk failure: source=${origin} phase=${current} reason=${cause}` +
-    ` controller=${controller} pongs=${bounded(confirmations)} elapsed_ms=${bounded(elapsed)}`;
+    ` controller=${controller} pongs=${bounded(confirmations)} elapsed_ms=${bounded(elapsed)}` +
+    ` pong1_age_ms=${offset(now)} update_messages=${measure(messages)} update_bytes=${measure(bytesWritten)}` +
+    ` ping2_seen_ms=${offset(seen)} ping2_valid_ms=${offset(valid)}` +
+    ` first_event=${event} event_source=${source} direction=${direction} event_ms=${offset(firstEvent ? firstEvent.at : now)}`;
 }
 
 async function kiosk(env, optionsText, ports) {
@@ -565,8 +579,11 @@ async function kiosk(env, optionsText, ports) {
       diagnosticsClosed = true;
       try {
         const phase = recovering && !generation ? 'recovering' : productDisplay?.phase?.();
+        const now = performance.now();
+        let observations;
+        try { observations = generation?.productDisplay?.observations?.(); } catch { /* Optional evidence. */ }
         console.error(kioskFailure(component, reason, phase, controller?.stage?.(),
-          confirmations, performance.now() - readyAt));
+          confirmations, now - readyAt, now, observations));
       } catch { /* Reporting cannot prevent shutdown. */ }
     }
     stop(true).catch(() => { source.exitCode = 1; });
