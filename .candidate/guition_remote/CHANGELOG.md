@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.5
+
+- The `guition kiosk failure:` line now shows what the App observed around the first Pong reply: outgoing updates, the next Ping and the first sign of a disconnect. This diagnostic update does not fix unexpected stops.
+- Update the installed App in place. If enrolled, leave `setup: false` and keep your settings, browser profile and panel firmware. If the App stops after it’s ready, share only the first `guition kiosk failure:` line from that run, if present.
+
 ## 0.1.4
 
 - After `guition kiosk ready`, the App now logs the first failure that forces it to stop as `guition kiosk failure:`. This helps diagnose unexpected stops but does not fix them.

@@ -53,6 +53,34 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
   let confirmations = 0;
   let confirmedUntil = -Infinity;
   const controller = new AbortController();
+  // Connection-local observations only. The App's ingress uses performance.now;
+  // sampling it directly here leaves the challenge's policy clock untouched.
+  let pong1, seen, valid, firstEvent;
+  let messages = 0, bytesWritten = 0;
+  function observedAt() {
+    try { return performance.now(); } catch { return NaN; }
+  }
+  function observe(kind, value) {
+    if (!lan || stopped || faulted || receiverClosed || firstEvent) return;
+    if (kind === 'pong-written') {
+      // Challenge writes strictly in sequence, starting at 1.
+      pong1 ??= observedAt();
+    } else if (kind === 'binary-written') {
+      // The baseline finishes before the first Ping can be accepted.
+      if (pong1 === undefined) return;
+      messages = Math.min(0xffffffff, messages + 1);
+      bytesWritten = Math.min(0xffffffff, bytesWritten + value);
+    } else if (kind === 'ping-frame') {
+      if (pong1 !== undefined) seen ??= value;
+    } else if (kind === 'ping-valid') {
+      if (value === seen) valid ??= value;
+    } else {
+      firstEvent = { kind, source: value, at: observedAt() };
+    }
+  }
+  function observations() {
+    return { pong1, messages, bytesWritten, seen, valid, firstEvent };
+  }
   function signalReady() {
     const resume = wake;
     wake = undefined;
@@ -101,6 +129,7 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
   }
   function fault(code, verifiedClose = false, detail) {
     if (stopped || faulted) return;
+    observe('shutdown', 'display');
     firstFailure = codes.has(code) ? code :
       codes.has(prepareFailure) ? prepareFailure : 'product-refused';
     faulted = true;
@@ -134,7 +163,13 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
     input.withdraw();
     try { attempt().pause(); } catch { fault('identity-refused'); }
   }
-  const receiverGone = () => publicLoss('transport-closed');
+  function receiverGone(kind) {
+    observe(kind, 'stream');
+    publicLoss('transport-closed');
+  }
+  const receiverError = () => receiverGone('error');
+  const receiverEnd = () => receiverGone('end');
+  const receiverClose = () => receiverGone('close');
   async function pump() {
     if (pumping || !peer || !lease || !confirmations || stopped || faulted || terminalCheck) return;
     pumping = true;
@@ -254,9 +289,9 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
     if (lan) phase = 'receiver-request';
     const reader = requestReader({ authority: lan ? remoteHost + ':3000' : '127.0.0.1:3000',
       panelId: binding.panel_id, username: binding.login });
-    socket.on('error', receiverGone);
-    socket.on('end', receiverGone);
-    socket.on('close', receiverGone);
+    socket.on('error', receiverError);
+    socket.on('end', receiverEnd);
+    socket.on('close', receiverClose);
     timer = setTimeout(() => fault('deadline-pre-pong'), 30000);
     function readRequest() {
       try {
@@ -315,6 +350,7 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
     const deadline = clock.now() + 30000;
     phase = 'public-101';
     lease = challenge({
+      onValidated: (_seq, receivedAt) => observe('ping-valid', receivedAt),
       clock, admitUntil: deadline, fail: () => {
         let expired = false;
         try { expired = clock.now() >= (renewalUntil ?? deadline); } catch { /* Fixed fallback. */ }
@@ -365,7 +401,7 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
       }
     });
     peer = upgrade(ws, external, submission.key, frame, {
-      now: clock.now, fail: publicLoss, firstLease,
+      now: clock.now, fail: publicLoss, firstLease, observe,
       canPing: () => !terminalCheck && !stopped && !faulted && lease.canPing() && live(),
       ping: (payload, receivedAt) => { void lease.ping(payload, receivedAt).catch(fault); },
       ...(input ? {
@@ -376,9 +412,9 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
     // The upgrade now owns terminal classification, including partial ingress.
     // An earlier raw listener would preempt its protocol refusal on the same EOF.
     admissionFailure = undefined;
-    external.off('error', receiverGone);
-    external.off('end', receiverGone);
-    external.off('close', receiverGone);
+    external.off('error', receiverError);
+    external.off('end', receiverEnd);
+    external.off('close', receiverClose);
     phase = 'public-admitted';
     for (const packet of baseline) {
       if (!live() || await peer.sendBinary(packet) !== true) throw Error();
@@ -410,7 +446,7 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
       throw Error('product display rejected');
     expectedClose = true;
   }
-  return Object.freeze({ onNative, onConfigured: signalReady, accept, prepare, close,
+  return Object.freeze({ onNative, onConfigured: signalReady, accept, prepare, close, observations,
     allowReceiverClose, receiverStopped: () => receiverRetired,
     frame: () => frame, phase: () => phase, stage: () => firstFailure ?? phase, baseline: () => baseline.slice(),
     updates: () => updates.slice(), live: () => !terminalCheck && live(),
