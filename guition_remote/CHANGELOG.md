@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.6
+
+- After the initial image, the App waits for the second heartbeat exchange before sending screen updates. It sends queued updates in order, leaving time for heartbeats and touch. Busy dashboards may take longer to catch up.
+- The first `guition kiosk failure:` line now includes the failed check, queue size and timing. These details do not confirm what appeared on the panel.
+- Update in place with the panel off. Keep your settings, port mapping, profile and firmware. If enrolled, leave `setup: false` and check both normal starts before powering the panel.
+
 ## 0.1.5
 
 - The `guition kiosk failure:` line now shows what the App observed around the first Pong reply: outgoing updates, the next Ping and the first sign of a disconnect. This diagnostic update does not fix unexpected stops.

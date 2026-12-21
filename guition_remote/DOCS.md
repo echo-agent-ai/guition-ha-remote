@@ -84,11 +84,17 @@ In **Log**, use the latest line from the failed start:
 | `guition startup rejected: tls` | Certificate creation or verification failed. Do not replace the trusted fingerprint without investigating. |
 | `guition startup rejected: kiosk` | Browser or setup listener startup failed. Check internal Core availability and administrator-only Ingress. |
 
+### What to expect when the panel connects
+
+In 0.1.6, the App sends the initial image, waits for the second heartbeat exchange, then pauses briefly. It sends updates in order, one at a time, leaving room for heartbeats and touch. The App queues up to 256 KiB of update data and pauses reading from the renderer as the queue fills.
+
+Busy dashboards may lag. The App cannot tell how much space the panel has left or whether it has drawn an update. A slow panel can still disconnect.
+
 ### If the App stops after `guition kiosk ready`
 
 In **Settings → Apps → Guition Remote Dashboard → Log**, find `guition kiosk ready` for the affected run. **Share only the first `guition kiosk failure:` line after it**, if present. An abrupt stop may leave no line. Keep the rest of the log and your settings private.
 
-In 0.1.5, `elapsed_ms` still measures time since the App was ready. The new fields describe one display connection. Their clock starts when the App finishes writing its first Pong reply (Pong 1).
+`elapsed_ms` measures time since the App was ready. The other fields below describe one display connection. Heartbeat and event times start when the App finishes writing its first Pong reply (Pong 1).
 
 | Field | What the App observed |
 |---|---|
@@ -97,8 +103,13 @@ In 0.1.5, `elapsed_ms` still measures time since the App was ready. The new fiel
 | `ping2_seen_ms` | Milliseconds to the first complete frame that could be Ping 2, before validation. |
 | `ping2_valid_ms` | Milliseconds from Pong 1 to Ping 2’s arrival if it passed the initial sequence-2 checks. This does not confirm a second Pong. |
 | `first_event`, `event_source`, `direction`, `event_ms` | The first close, error or local shutdown trigger, where the App observed it, its apparent direction and when it happened in milliseconds. These observations alone cannot establish the cause. |
+| `check` | The first check that failed. |
+| `queue_bytes`, `peak_bytes`, `inflight_bytes` | Current and highest queued update bytes, both including any write in progress. The third value is the size of that write. |
+| `private_unread_bytes` | Bytes waiting for the App to read from the renderer, separate from the update queue. |
+| `paused`, `pause_count`, `pause_ms` | Whether reading is paused, how often the App paused and total milliseconds paused, including any current pause. |
+| `write_ms` | Milliseconds since the current update write began, or the duration of the last completed update write. |
 
-`0` is a measured value. `none` means the App saw no matching event, `unknown` means it could not tell, and `unavailable` means there was no completed Pong 1 to measure from.
+`0` is a measured value. `none` means no matching event or write, `unknown` means the App could not tell, and `unavailable` means there was no connection or no completed Pong 1 for a time measured from it.
 
 ## Pair separately obtained firmware
 
@@ -120,7 +131,8 @@ Use original credentials, not URL-encoded text. The panel username and password 
 
 ## Updates and rollback
 
-- **Updating to 0.1.5?** Update the App in place. Leave `setup: false` if enrolled and keep the current panel firmware. This release adds diagnostics only.
+- **Updating to 0.1.6?** Turn the panel off and update the App in place. Keep your port mapping and current firmware. If enrolled, leave `setup: false`.
 - Keep the `#stable` repository, saved settings and browser profile. Do not uninstall. In **Settings → Apps**, select **↻ Check for updates**. Open **Guition Remote Dashboard → Info → Update** if offered. Review the changelog, select **Update** again and wait for the source build. Verify **Current version** matches the update you selected. If enrolled, keep `setup` off and repeat both normal starts.
+- After both starts pass, power on the panel. Check that the dashboard stays visible, taps reach the right controls and the panel reconnects without triggering a held control. Use harmless controls for these checks.
 - The App requests backup exclusion for its browser profile. If login is revoked or a restore lacks the profile, enroll the same account again. Investigate unexpected certificate changes. After confirmed replacement, repeat enrollment and update the pin. Rebuild and reflash privately if the pin or password changes.
 - **Roll back:** stop the repository App, disable automatic start and remove its port mapping. Restore the previous configuration and restart only the previous App if applicable. If flashed, restore the matching known-good panel image and verify the previous dashboard and touch.
