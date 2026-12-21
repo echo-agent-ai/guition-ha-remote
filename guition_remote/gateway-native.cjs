@@ -111,10 +111,20 @@ function validClose(bytes) {
           (code >= 3000 && code <= 4999)) && isUtf8(bytes.subarray(2));
 }
 
+function productRoute(url) {
+  try {
+    const parsed = new URL(url);
+    if (parsed.href !== url || parsed.origin !== origin || parsed.username || parsed.password ||
+        !url.startsWith(origin + '/') || parsed.pathname.startsWith('//') ||
+        /^\/auth(?:\/|$)/i.test(decodeURIComponent(parsed.pathname))) return null;
+    return url.slice(origin.length);
+  } catch { return null; }
+}
+
 function nativeReader(leg, binding, emit, taps = undefined) {
   const product = binding?.profile === 'product-display-v1';
   if ((leg !== 'B' && leg !== 'D') || binding?.origin !== origin ||
-      (product ? !/^\/(?!\/)[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)*$/.test(binding.path) :
+      (product ? typeof binding.path !== 'string' || productRoute(origin + binding.path) !== binding.path :
         binding.path !== path) || typeof emit !== 'function') throw { reason: 'bad_binding' };
   const expected = product ? Buffer.from(origin + binding.path) : proof;
 
@@ -297,4 +307,4 @@ function nativeReader(leg, binding, emit, taps = undefined) {
   return { push, sawBDisplay, freeze, beginClose, finish };
 }
 
-module.exports = { nativeReader };
+module.exports = { nativeReader, productRoute };

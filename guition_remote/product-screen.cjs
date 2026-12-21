@@ -82,7 +82,8 @@ function sameBacking(a, b) {
     a.size === b.size && a.uid === b.uid;
 }
 
-async function checkProductScreen({ original, dashboard, display, backing, onBacking, onFailure }) {
+async function checkProductScreen({ original, dashboard, display, backing, onBacking, onFailure,
+  epoch, current = () => true }) {
   let fd, reason, operation = 'screen-refused';
   function predicate(ok, code) {
     if (!ok) reason ??= code;
@@ -93,14 +94,15 @@ async function checkProductScreen({ original, dashboard, display, backing, onBac
     const { framebuffer } = display;
     const live = () => {
       predicate(original.page === page && display.framebuffer === framebuffer, 'identity-refused');
-      predicate(dashboard.ready() === true, 'dashboard-refused');
+      predicate(current() === true && (epoch ? dashboard.current(epoch) : dashboard.ready()) === true,
+        'dashboard-refused');
       predicate(display.loss() === false, 'screen-refused');
     };
     async function verify() {
       live();
       predicate(await original.verify() === true, 'identity-refused');
       live();
-      predicate(await dashboard.check() === true, 'dashboard-refused');
+      predicate(await dashboard.check(epoch) === true, 'dashboard-refused');
       live();
     }
 
@@ -158,7 +160,8 @@ async function checkProductScreen({ original, dashboard, display, backing, onBac
 // Lightweight continuity after the original and first post-write screen
 // proofs. Never use a cached ready bit alone: sample the same file identity,
 // current owned target, and live HA page/account on every call.
-async function checkProductContinuity({ original, dashboard, display, binding, backing, onFailure }) {
+async function checkProductContinuity({ original, dashboard, display, binding, backing, onFailure,
+  epoch, current: owns = () => true }) {
   let fd, reason = 'screen-refused';
   function predicate(ok, code) {
     if (!ok) {
@@ -168,17 +171,18 @@ async function checkProductContinuity({ original, dashboard, display, binding, b
   }
   try {
     const page = original.page, framebuffer = display.framebuffer;
-    const expectedUrl = 'http://homeassistant:8123' + binding.dashboard_path;
+    const expectedUrl = epoch ? epoch.url : 'http://homeassistant:8123' + binding.dashboard_path;
     predicate(!!backing, 'screen-backing');
     predicate(typeof page?.evaluate === 'function' &&
       typeof page.url === 'function' && typeof binding.user_id === 'string',
     'identity-refused');
     async function owner() {
       reason = 'identity-refused';
-      predicate(original.page === page && display.framebuffer === framebuffer &&
+      predicate(owns() === true && original.page === page && display.framebuffer === framebuffer &&
         page.url() === expectedUrl && await original.verify() === true, 'identity-refused');
       reason = 'dashboard-refused';
-      predicate(dashboard.ready() === true, 'dashboard-refused');
+      predicate(owns() === true && (epoch ? dashboard.current(epoch) : dashboard.ready()) === true,
+        'dashboard-refused');
       reason = 'screen-refused';
       predicate(display.loss() === false, 'screen-refused');
     }
@@ -193,7 +197,9 @@ async function checkProductContinuity({ original, dashboard, display, binding, b
       current.isFile() && current.nlink === 1n && sameBacking(source, current),
     'screen-backing');
     reason = 'dashboard-refused';
-    const pageState = await page.evaluate(({ expectedUrl: url, userId }) => {
+    const pageState = epoch ? await dashboard.read(epoch, 'snapshot1').then(state =>
+      state.url === expectedUrl && state.user.id === binding.user_id) :
+      await page.evaluate(({ expectedUrl: url, userId }) => {
       const root = document.querySelector('home-assistant');
       const hass = root?.hass, connection = hass?.connection, socket = connection?.socket;
       if (window.location.href !== url || window.innerWidth !== 1280 ||

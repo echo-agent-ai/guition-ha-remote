@@ -7,6 +7,7 @@ function createProductInput({ current, check, dispatch, cancel, onLoss }) {
     throw Error('product input rejected');
   let lost = false, logicalHeld = false, mayHold = false, cancelled = false;
   let x = 0, y = 0, queued = 0, tail = Promise.resolve(), closing;
+  const active = () => !lost && current() === true;
   function withdraw(notify = false) {
     if (lost) return;
     lost = true;
@@ -40,11 +41,11 @@ function createProductInput({ current, check, dispatch, cancel, onLoss }) {
       x = nextX; y = nextY;
       queued++;
       void serial(async () => {
-        if (await check() !== true || !current() || lost) throw Error();
+        if (await check() !== true || !active()) throw Error();
         // Track the gesture at dispatch, not at admission: a previous queued
         // up must not clear a later down that has since reached this target.
         if (kind === 1) mayHold = true;
-        await dispatch(kind === 1 ? 'down' : kind === 2 ? 'move' : 'up', nextX, nextY);
+        await dispatch(kind === 1 ? 'down' : kind === 2 ? 'move' : 'up', nextX, nextY, active);
         if (kind === 3 && !lost) mayHold = false;
       }).catch(() => withdraw(true)).finally(() => { queued--; });
       return true;

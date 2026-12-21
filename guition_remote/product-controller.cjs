@@ -14,32 +14,39 @@ function exact(value, keys) {
     keys.every(key => Object.hasOwn(value, key));
 }
 
-async function witnessAdapter(original, dashboard, binding) {
+async function witnessAdapter(original, dashboard, binding, epoch) {
   const page = original.page;
   if (!page?.evaluateHandle || !page?.on || !page?.off) throw failure();
-  const handle = await page.evaluateHandle(install, {
-    userId: binding.user_id, expectedUrl: origin + binding.dashboard_path
+  const expectedUrl = epoch ? epoch.url : origin + binding.dashboard_path;
+  const live = () => epoch ? dashboard.current(epoch) : dashboard.ready();
+  if (!live()) throw failure();
+  // Use the page owner's pinned HA objects, not a second capture which could
+  // silently switch connections between destination proof and admission.
+  const handle = epoch ? null : await page.evaluateHandle(install, {
+    userId: binding.user_id, expectedUrl
   });
   let lost = false, notify;
   const document = {}, connection = {}, socket = {};
   const lose = () => { lost = true; notify?.(); };
-  for (const event of ['framenavigated', 'close', 'crash']) page.on(event, lose);
-  const monitor = handle.evaluate(evaluations.monitor).then(lose, lose);
+  const unwatch = epoch && dashboard.watch(epoch, lose);
+  if (handle) for (const event of ['framenavigated', 'close', 'crash']) page.on(event, lose);
+  const monitor = handle?.evaluate(evaluations.monitor).then(lose, lose);
   async function guard() {
-    if (lost || !dashboard.ready() || await original.verify() !== true || lost)
+    if (lost || !live() || await original.verify() !== true || lost || !live())
       throw failure();
   }
   return {
     watch(onLoss) {
       if (notify) throw failure();
       notify = onLoss;
-      if (lost || !dashboard.ready()) lose();
+      if (lost || !live()) lose();
       return () => { notify = undefined; };
     },
     async snapshot() {
       await guard();
-      const value = await handle.evaluate(evaluations.facts);
-      validateResult('facts', value, binding.user_id, origin + binding.dashboard_path);
+      const value = epoch ? await dashboard.read(epoch, 'snapshot1') :
+        await handle.evaluate(evaluations.facts);
+      validateResult('facts', value, binding.user_id, expectedUrl);
       await guard();
       return { ...value, document, connection, socket };
     },
@@ -48,13 +55,19 @@ async function witnessAdapter(original, dashboard, binding) {
       const probe = command.type === 'auth/current_user' ? 'user' :
         command.type === 'auth/refresh_tokens' ? 'records' : null;
       if (!probe) throw failure();
-      const value = await handle.evaluate(evaluations.read, probe);
-      validateResult(probe, value, binding.user_id, origin + binding.dashboard_path);
+      const value = epoch ? await dashboard.read(epoch, probe) :
+        await handle.evaluate(evaluations.read, probe);
+      validateResult(probe, value, binding.user_id, expectedUrl);
       await guard();
       return probe === 'records' ?
         value.map(([id, is_current]) => ({ id, is_current })) : value;
     },
     async close() {
+      if (epoch) {
+        lost = true;
+        unwatch();
+        return;
+      }
       for (const event of ['framenavigated', 'close', 'crash']) page.off(event, lose);
       try { await handle.evaluate(evaluations.close); }
       finally {
@@ -69,8 +82,9 @@ async function witnessAdapter(original, dashboard, binding) {
 // The display-only owner never starts the stock browser controller, writes
 // credentials to Chromium, or acknowledges configuration on the native wire.
 function createProductController({ socket, binding, dashboard, original, authenticate,
+  epoch, current: owns = () => true,
   currentBinding = () => binding, now = () => performance.now(),
-  createWitness = () => witnessAdapter(original, dashboard, binding),
+  createWitness = () => witnessAdapter(original, dashboard, binding, epoch),
   attempt, onLoss, onConfigured = () => {} }) {
   validateProductBinding(binding);
   if (!socket?.on || !socket?.write || !socket?.destroy ||
@@ -109,13 +123,21 @@ function createProductController({ socket, binding, dashboard, original, authent
     const time = now();
     return Number.isFinite(time) && time < until;
   }
+  function live() {
+    return !stopped && !faulted && owns() === true && attempt.active() && sameBinding() &&
+      (epoch ? dashboard.current(epoch) : dashboard.ready());
+  }
+  function guard() {
+    if (!live() || !timely() || socket.destroyed) throw failure();
+  }
   async function current() {
-    if (stopped || faulted || !attempt.active() || !timely() || !sameBinding() || !dashboard.ready() ||
-        await original.verify() !== true || await dashboard.check() !== true ||
-        !dashboard.ready() || stopped || faulted || !attempt.active() ||
-        !timely() || !sameBinding() || await original.verify() !== true ||
-        stopped || faulted || !attempt.active())
-      throw failure();
+    guard();
+    if (await original.verify() !== true) throw failure();
+    guard();
+    if (await dashboard.check(epoch) !== true) throw failure();
+    guard();
+    if (await original.verify() !== true) throw failure();
+    guard();
   }
   async function processRecord(record) {
     lastStage = state === 'auth' ? 'request' : 'configure';
@@ -127,7 +149,7 @@ function createProductController({ socket, binding, dashboard, original, authent
           (record.base !== undefined && record.base !== origin) ||
           record.user !== binding.login || typeof record.pass !== 'string' ||
           !record.pass || !record.pass.isWellFormed() || Buffer.byteLength(record.pass) > 1024 ||
-          !attempt.active() || !sameBinding() || !dashboard.ready())
+          !live())
         throw failure();
       until = now() + 30000;
       if (!Number.isFinite(until) || !timely()) throw failure();
@@ -144,16 +166,17 @@ function createProductController({ socket, binding, dashboard, original, authent
       // dashboard.check(), not the proof grant's distinct refresh-record ID.
       let pageWitness;
       try {
+        guard();
         lastStage = 'page-witness';
         pageWitness = await createWitness();
+        guard();
         if (await proof.witness(pageWitness) !== true) throw failure();
         await current();
       } finally {
         proof.discard();
         await pageWitness?.close();
       }
-       if (faulted || stopped || !attempt.active() || !timely() || socket.destroyed)
-         throw failure();
+      guard();
       password = record.pass;
       lastStage = 'response';
       const response = Buffer.from(JSON.stringify({
@@ -163,8 +186,7 @@ function createProductController({ socket, binding, dashboard, original, authent
       await new Promise((resolve, reject) => {
         socket.write(response, error => error ? reject(failure()) : resolve());
       });
-       if (faulted || stopped || !attempt.active() || !timely() || socket.destroyed)
-         throw failure();
+      guard();
       state = 'configure';
       lastStage = 'await-configure';
       return;
@@ -174,7 +196,8 @@ function createProductController({ socket, binding, dashboard, original, authent
          record.id !== binding.panel_id || record.user !== binding.login ||
          record.pass !== password || !attempt.verified()) throw failure();
     await current();
-    if (!attempt.verified() || stopped || faulted) throw failure();
+    guard();
+    if (!attempt.verified()) throw failure();
     password = undefined;
     state = 'configured';
     lastStage = 'configured';
@@ -233,8 +256,7 @@ function createProductController({ socket, binding, dashboard, original, authent
     configured: () => {
       if (!stopped && !faulted && state === 'configured' &&
           (!sameBinding() || !attempt.verified())) fault();
-      return !stopped && !faulted && state === 'configured' &&
-        attempt.verified() && dashboard.ready();
+      return state === 'configured' && live() && attempt.verified();
     },
     armRetirement(panel) {
       if (stopped || faulted || state !== 'configured' || pending || buffer.length ||
