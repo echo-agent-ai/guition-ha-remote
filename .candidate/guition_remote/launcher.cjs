@@ -384,7 +384,7 @@ function kioskFailure(component, reason, phase, stage, confirmations, elapsed, n
     'post-pong-check', 'confirmed-1', 'confirmed-2', 'renewed', 'receiver-stopped', 'recovering']);
   const controller = fixed(stage, ['waiting', 'request', 'proof', 'page-witness', 'response',
     'await-configure', 'configure', 'configured']);
-  const cause = fixed(reason, ['request-refused', 'auth-refused', 'witness-refused', 'proof-cleanup',
+  const causes = ['request-refused', 'auth-refused', 'witness-refused', 'proof-cleanup',
     'private-open-refused', 'upgrade-refused', 'websocket-refused', 'transport-closed',
     'dashboard-refused', 'identity-refused', 'screen-refused', 'screen-changed', 'screen-mismatch',
     'screen-backing', 'screen-format', 'deadline-pre-pong', 'deadline-post-pong', 'native-parse',
@@ -396,7 +396,12 @@ function kioskFailure(component, reason, phase, stage, confirmations, elapsed, n
     'product-upgrade-http-429', 'product-upgrade-http-500', 'product-upgrade-http-502',
     'product-upgrade-http-503', 'product-upgrade-http-other', 'renderer-lost', 'dashboard-lost',
     'bridge-lost', 'controller-lost', 'listener-lost', 'retirement-failed', 'rearm-failed',
-    'recovery-timeout']);
+    'recovery-timeout'];
+  const cause = fixed(reason, causes);
+  const check = fixed(observations.check ?? cause, [...causes, 'baseline-limit', 'baseline-mask',
+    'packet-limit', 'update-budget', 'private-inactive', 'private-unaccepted', 'pause-io', 'resume-io',
+    'configuration', 'display-loss', 'expired-credit', 'update-submission', 'update-completion',
+    'terminal-error', 'terminal-unread', 'challenge']);
   const bounded = n => Number.isFinite(n) ? Math.min(0xffffffff, Math.max(0, Math.floor(n))) : 0;
   const { pong1, messages, bytesWritten, seen, valid, firstEvent } = observations;
   const measure = n => !Number.isFinite(pong1) ? 'unavailable' :
@@ -409,11 +414,18 @@ function kioskFailure(component, reason, phase, stage, confirmations, elapsed, n
   const source = firstEvent ? fixed(firstEvent.source,
     ['stream', 'socket', 'websocket', 'write', 'upgrade', 'display']) : origin;
   const direction = event === 'end' ? 'inbound' : event === 'shutdown' ? 'local' : 'unknown';
+  const flow = observations.pressure;
+  const metric = key => !flow ? 'unavailable' :
+    Number.isFinite(flow[key]) && flow[key] >= 0 ? bounded(flow[key]) : 'unknown';
+  const write = flow && flow.writeMs === undefined ? 'none' : metric('writeMs');
   return `guition kiosk failure: source=${origin} phase=${current} reason=${cause}` +
     ` controller=${controller} pongs=${bounded(confirmations)} elapsed_ms=${bounded(elapsed)}` +
     ` pong1_age_ms=${offset(now)} update_messages=${measure(messages)} update_bytes=${measure(bytesWritten)}` +
     ` ping2_seen_ms=${offset(seen)} ping2_valid_ms=${offset(valid)}` +
-    ` first_event=${event} event_source=${source} direction=${direction} event_ms=${offset(firstEvent ? firstEvent.at : now)}`;
+    ` first_event=${event} event_source=${source} direction=${direction} event_ms=${offset(firstEvent ? firstEvent.at : now)}` +
+    ` check=${check} queue_bytes=${metric('queued')} peak_bytes=${metric('peak')}` +
+    ` inflight_bytes=${metric('inflight')} private_unread_bytes=${metric('unread')}` +
+    ` paused=${metric('paused')} pause_count=${metric('pauseCount')} pause_ms=${metric('pauseMs')} write_ms=${write}`;
 }
 
 async function kiosk(env, optionsText, ports) {

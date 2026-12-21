@@ -43,9 +43,14 @@ function beginProductAttempt({ binding, pin, connect = tls.connect, onNative, on
   const expected = Buffer.from(pin, 'hex');
   const listeners = new Set();
   let started = false, lost = false, stopping = false, accepted = false, socket;
-  let cancel;
+  let cancel, finalUnread, failedCheck;
+  function unread() {
+    if (lost || stopping) return finalUnread;
+    try { return socket?.readableLength; } catch { return undefined; }
+  }
   function invalidate(reason) {
     if (lost || stopping) return;
+    finalUnread = unread();
     lost = true;
     const wasAccepted = accepted;
     accepted = false;
@@ -56,6 +61,7 @@ function beginProductAttempt({ binding, pin, connect = tls.connect, onNative, on
   }
   function close() {
     if (stopping) return;
+    finalUnread = unread();
     stopping = true;
     accepted = false;
     cancel?.(Error('product-upgrade-closed'));
@@ -66,6 +72,10 @@ function beginProductAttempt({ binding, pin, connect = tls.connect, onNative, on
     return !stopping && !lost && started && socket &&
       socket.destroyed !== true && socket.readableEnded !== true &&
       socket.writableEnded !== true;
+  }
+  function verified() {
+    failedCheck = !active() ? 'private-inactive' : !accepted ? 'private-unaccepted' : undefined;
+    return !failedCheck;
   }
   function feed(bytes) {
     if (!Buffer.isBuffer(bytes) || bytes.length > 65536) return invalidate('product-native');
@@ -149,15 +159,18 @@ function beginProductAttempt({ binding, pin, connect = tls.connect, onNative, on
     });
   }
   return Object.freeze({
-    binding, open, active: () => !!active(), verified: () => !!active() && accepted,
+    binding, open, active: () => !!active(), verified, unread,
+    failedCheck: () => failedCheck,
     pause() {
-      if (!active() || !accepted) throw Error('product attempt rejected');
-      socket.pause();
+      if (!verified()) throw Error('product attempt rejected');
+      try { socket.pause(); }
+      catch { failedCheck = 'pause-io'; throw Error('product attempt rejected'); }
     },
-    resume() {
-      if (!active() || !accepted || socket.readableLength > 32768)
+    resume({ buffered = false } = {}) {
+      if (!verified() || (buffered !== true && socket.readableLength > 32768))
         throw Error('product attempt rejected');
-      socket.resume();
+      try { socket.resume(); }
+      catch { failedCheck = 'resume-io'; throw Error('product attempt rejected'); }
     },
     watch(listener) {
       if (typeof listener !== 'function' || stopping || lost)
