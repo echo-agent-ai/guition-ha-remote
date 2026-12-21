@@ -6,7 +6,7 @@ function createProductInput({ current, check, dispatch, cancel, onLoss }) {
   if ([current, check, dispatch, cancel, onLoss].some(fn => typeof fn !== 'function'))
     throw Error('product input rejected');
   let lost = false, logicalHeld = false, mayHold = false, cancelled = false;
-  let x = 0, y = 0, queued = 0, tail = Promise.resolve(), closing;
+  let x = 0, y = 0, queued = 0, tail = Promise.resolve(), closing, closeFailure;
   const active = () => !lost && current() === true;
   function withdraw(notify = false) {
     if (lost) return;
@@ -46,7 +46,8 @@ function createProductInput({ current, check, dispatch, cancel, onLoss }) {
         // up must not clear a later down that has since reached this target.
         if (kind === 1) mayHold = true;
         await dispatch(kind === 1 ? 'down' : kind === 2 ? 'move' : 'up', nextX, nextY, active);
-        if (kind === 3 && !lost) mayHold = false;
+        // An issued up can be acknowledged after withdrawal, before close joins us.
+        if (kind === 3) mayHold = false;
       }).catch(() => withdraw(true)).finally(() => { queued--; });
       return true;
     } catch {
@@ -70,16 +71,20 @@ function createProductInput({ current, check, dispatch, cancel, onLoss }) {
       // Join an issued CDP operation before cancelling on the same target.
       // A stalled operation must not hold renderer shutdown indefinitely.
       let safe = await bounded(tail);
+      if (!safe) closeFailure = 'input-join';
       if (mayHold && !cancelled) {
         cancelled = true;
-        if (!await bounded(Promise.resolve().then(cancel))) safe = false;
+        if (!await bounded(Promise.resolve().then(cancel))) {
+          closeFailure ??= 'input-cancel';
+          safe = false;
+        }
       }
       return safe;
     })();
     return closing;
   }
   return Object.freeze({ accept, serialize, idle: () => tail,
-    quiet: () => !logicalHeld && queued === 0, withdraw, close });
+    quiet: () => !logicalHeld && queued === 0, withdraw, close, closeFailure: () => closeFailure });
 }
 
 module.exports = { createProductInput };

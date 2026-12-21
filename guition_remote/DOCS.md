@@ -133,8 +133,10 @@ Use original credentials, not URL-encoded text. The panel username and password 
 
 ## Updates and rollback
 
-- **Updating to 0.1.7?** Turn the panel off and update the App in place. Keep your port mapping and current firmware. If enrolled, leave `setup: false`.
+- **Updating to 0.1.8?** Turn the panel off and update the App in place. Keep your port mapping. This App update does not require a firmware change. If enrolled, leave `setup: false`.
 - Keep the `#stable` repository, saved settings and browser profile. Do not uninstall. In **Settings → Apps**, select **↻ Check for updates**. Open **Guition Remote Dashboard → Info → Update** if offered. Review the changelog, select **Update** again and wait for the source build. Verify **Current version** matches the update you selected. If enrolled, keep `setup` off and repeat both normal starts.
 - After both starts pass, power on the panel. Check that the dashboard stays visible, taps reach the right controls and the panel reconnects without triggering a held control. Use harmless controls for these checks.
+- Page changes can briefly show **Connecting…**. In the App log, `guition kiosk recovered` gives the recovery duration. `trigger` and `link` describe what the App noticed first: `page` for a page transition, `panel` for the panel connection or `private` for the internal renderer connection. They do not prove which side disconnected.
+- If you see `reason=retirement-failed`, note `step` (the failed cleanup operation) and `pongs` (live confirmations on the old connection). On a failure line, `elapsed_ms` counts from the initial ready message, not the start of recovery.
 - The App requests backup exclusion for its browser profile. If login is revoked or a restore lacks the profile, enroll the same account again. Investigate unexpected certificate changes. After confirmed replacement, repeat enrollment and update the pin. Rebuild and reflash privately if the pin or password changes.
 - **Roll back:** stop the repository App, disable automatic start and remove its port mapping. Restore the previous configuration and restart only the previous App if applicable. If flashed, restore the matching known-good panel image and verify the previous dashboard and touch.

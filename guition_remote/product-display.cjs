@@ -48,7 +48,7 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
       (typeof original.touch !== 'function' ||
        typeof original.touchCancel !== 'function')) throw Error('product display rejected');
   let stopped = false, faulted = false, full = false, frozen = false, frame, closing;
-  let cleanupSafe = true;
+  let cleanupSafe = true, closeFailure;
   const active = () => !stopped && !faulted && !receiverClosed && (!current || current() === true);
   let expectedClose = false, receiverClosed = false, receiverRetired = false;
   let phase = 'setup', admissionFailure;
@@ -506,7 +506,10 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
     } finally {
       try { proof?.discard(); } catch { cleanupSafe = false; }
       try { await witness?.close(); } catch { cleanupSafe = false; }
-      if (!cleanupSafe) throw Error();
+      if (!cleanupSafe) {
+        closeFailure ??= 'display-cleanup';
+        throw Error();
+      }
     }
     if (!active()) throw Error();
     if (onAuthenticatedRequest) {
@@ -636,16 +639,37 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
     updateBytes = 0;
   }
   async function join() {
-    const verified = !terminalCheck || await terminalCheck;
-    withdraw();
-    let timeout;
+    let timeout, step = 'display-terminal';
     try {
+      const verified = !terminalCheck || await terminalCheck;
+      if (!verified) closeFailure ??= step;
+      step = 'withdraw';
+      withdraw();
+      step = 'display-writes';
       const writes = Promise.race([
         Promise.resolve(peer?.drained?.()).then(() => true),
         new Promise(resolve => { timeout = setTimeout(() => resolve(false), 750); })
-      ]);
-      const [inputSafe, written] = await Promise.all([input?.close(), writes, pending]);
+      ]).then(written => {
+        if (!written) closeFailure ??= 'display-writes';
+        return written;
+      }, error => {
+        closeFailure ??= 'display-writes';
+        throw error;
+      });
+      step = 'display-input';
+      const contacts = input?.close().then(safe => {
+        if (!safe) closeFailure ??= input.closeFailure() ?? 'display-input';
+        return safe;
+      }, error => {
+        closeFailure ??= 'display-input';
+        throw error;
+      });
+      step = 'display-drain';
+      const [inputSafe, written] = await Promise.all([contacts, writes, pending]);
       return verified && inputSafe !== false && written && cleanupSafe;
+    } catch (error) {
+      closeFailure ??= step;
+      throw error;
     } finally { clearTimeout(timeout); }
   }
   function close() {
@@ -658,6 +682,7 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
     expectedClose = true;
   }
   return Object.freeze({ onNative, onConfigured: signalReady, accept, prepare, withdraw, close, observations,
+    closeFailure: () => closeFailure,
     allowReceiverClose, receiverStopped: () => receiverRetired,
     frame: () => frame, phase: () => phase, stage: () => firstFailure ?? phase, baseline: () => baseline.slice(),
     updates: () => updates.slice(), live: () => !terminalCheck && live(),
