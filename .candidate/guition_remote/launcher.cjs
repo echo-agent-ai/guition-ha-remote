@@ -379,6 +379,21 @@ function fixed(value, allowed) {
   return allowed.find(label => label === value) ?? 'unknown';
 }
 
+function recoveryDetail(recovery, reason) {
+  if (!recovery) return '';
+  const trigger = fixed(recovery.trigger, ['navigation', 'page', 'transport']);
+  const link = fixed(recovery.link, ['panel', 'private', 'page']);
+  let detail = ` trigger=${trigger} link=${link}`;
+  if (reason === 'retirement-failed') {
+    const step = fixed(recovery.retirement?.step, ['withdraw', 'registration', 'arm',
+      'attempt-close', 'display-drain', 'display-terminal', 'display-writes', 'display-input',
+      'display-cleanup', 'input-join', 'input-cancel', 'startup-join', 'receiver-close',
+      'controller-close', 'panel-counter']);
+    detail += ` step=${step}`;
+  }
+  return detail;
+}
+
 function kioskFailure(component, reason, phase, stage, confirmations, elapsed, now, observations = {}) {
   const origin = fixed(component, ['display', 'private', 'renderer', 'dashboard', 'bridge',
     'controller', 'listener', 'recovery']);
@@ -601,10 +616,9 @@ async function kiosk(env, optionsText, ports) {
       try {
         const phase = recovering && !generation ? 'recovering' : productDisplay?.phase?.();
         const now = performance.now();
-        let observations;
-        try { observations = generation?.productDisplay?.observations?.(); } catch { /* Optional evidence. */ }
-        console.error(kioskFailure(component, reason, phase, controller?.stage?.(),
-          confirmations, now - readyAt, now, observations));
+        const evidence = recovering?.retirement ?? snapshot(generation);
+        console.error(kioskFailure(component, reason, phase, evidence.stage,
+          evidence.pongs, now - readyAt, now, evidence.observations) + recoveryDetail(recovering, reason));
       } catch { /* Reporting cannot prevent shutdown. */ }
     }
     stop(true).catch(() => { source.exitCode = 1; });
@@ -614,34 +628,47 @@ async function kiosk(env, optionsText, ports) {
       (!recovering || performance.now() - recovering.since < 30000) &&
       (!navigable || dashboard.current(owner.epoch));
   }
-  function receiverLoss(owner, reason, verifiedClose = false, detail) {
+  function snapshot(owner) {
+    const evidence = { pongs: confirmations };
+    try { evidence.stage = (owner?.controller ?? controller)?.stage?.(); } catch { /* Optional evidence. */ }
+    try { evidence.observations = owner?.productDisplay?.observations?.(); } catch { /* Optional evidence. */ }
+    return evidence;
+  }
+  function receiverLoss(owner, reason, verifiedClose = false, detail, link = 'panel') {
     if (!current(owner)) return;
     // A verified terminal Pong 2 permits retirement, never a live input lease.
     const confirmed = confirmations >= 2 || (confirmations === 1 && verifiedClose === true);
     if (!interactive || !confirmed || reason !== 'transport-closed')
       return fatal('display', reason === 'product-refused' ? detail ?? reason : reason);
-    suspend('transport');
+    suspend('transport', link);
   }
-  function suspend(trigger) {
+  function suspend(trigger, link = 'page') {
     if (cancelled || stopping || !bridgeStartup) return;
     if (!recovering) {
-      recovering = { trigger, since: performance.now() };
+      recovering = { trigger, link, since: performance.now() };
       recoveryTimer = setTimeout(() => fatal('recovery', 'recovery-timeout'), 30000);
     }
     // The page has already revoked this epoch. Retire by owner reference,
     // not current(), and disarm the private connection in the same turn.
     const old = generation;
     if (!old) return;
+    const evidence = recovering.retirement = snapshot(old);
     generation = null;
     confirmations = 0;
     try {
+      evidence.step = 'withdraw';
       old.productDisplay.withdraw?.();
+      evidence.step = 'registration';
       const stage = old.controller?.stage?.();
       old.registered = old.configured || stage === 'configured' || trigger === 'transport';
-      if (old.registered) old.controller.armRetirement(panelNumber);
-      else if ((old.controller && !['waiting', 'request', 'proof', 'page-witness'].includes(stage)) ||
+      if (old.registered) {
+        evidence.step = 'arm';
+        old.controller.armRetirement(panelNumber);
+      } else if ((old.controller && !['waiting', 'request', 'proof', 'page-witness'].includes(stage)) ||
           old.attempt.verified()) throw Error();
+      evidence.step = 'attempt-close';
       old.attempt.close();
+      evidence.step = 'display-drain';
       old.drained = Promise.resolve(old.productDisplay.close()).catch(() => false);
       retiring = old;
     } catch { return fatal('recovery', 'retirement-failed'); }
@@ -658,14 +685,22 @@ async function kiosk(env, optionsText, ports) {
       // listener. Always join that start and retire it before trying again.
       const old = retiring;
       if (old) {
-        if (await old.drained !== true) throw Error();
+        const evidence = recovering.retirement;
+        if (await old.drained !== true) {
+          evidence.step = old.productDisplay.closeFailure?.() ?? 'display-drain';
+          throw Error();
+        }
+        evidence.step = 'startup-join';
         await old.startup;
+        evidence.step = 'receiver-close';
         await old.receiver?.close();
         receiver = receiverStartup = undefined;
+        evidence.step = 'controller-close';
         await old.controller?.close();
         controller = controllerStartup = undefined;
-        productDisplay = attempt = retiring = undefined;
+        evidence.step = 'panel-counter';
         if (old.registered && ++panelNumber > 0xffffffff) throw Error();
+        productDisplay = attempt = retiring = recovering.retirement = undefined;
       }
       if (stopping || cancelled || owned.loss()) return;
       const epoch = navigable ? dashboard.epoch() : undefined;
@@ -698,11 +733,12 @@ async function kiosk(env, optionsText, ports) {
           const elapsed = Math.floor(performance.now() - recovering.since);
           if (!Number.isFinite(elapsed) || elapsed < 0 || elapsed >= 30000)
             return fatal('recovery', 'recovery-timeout');
-          const { trigger } = recovering;
+          const trigger = fixed(recovering.trigger, ['navigation', 'page', 'transport']);
+          const link = fixed(recovering.link, ['panel', 'private', 'page']);
           recovering = undefined;
           clearTimeout(recoveryTimer);
           if (readyAt !== undefined && !diagnosticsClosed) {
-            try { announce(`guition kiosk recovered: trigger=${trigger} elapsed_ms=${elapsed}`); }
+            try { announce(`guition kiosk recovered: trigger=${trigger} elapsed_ms=${elapsed} link=${link}`); }
             catch { /* Reporting cannot interrupt the stream. */ }
           }
         }
@@ -731,7 +767,7 @@ async function kiosk(env, optionsText, ports) {
         if (interactive && confirmations >= 2 && accepted === true &&
             ['product-upgrade-closed', 'product-upgrade-eof',
               'product-upgrade-transport'].includes(reason))
-          receiverLoss(owner, 'transport-closed');
+          receiverLoss(owner, 'transport-closed', false, undefined, 'private');
         else fatal('private', reason);
       } });
     owner.attempt = attempt;

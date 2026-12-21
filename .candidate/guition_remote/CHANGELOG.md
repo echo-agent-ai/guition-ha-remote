@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.8
+
+- When a page changes or a connection closes during a tap, the App no longer cancels a release the browser has already acknowledged. Interrupted or uncertain touches still receive a cancellation.
+- Recovery logs identify the first affected link. If cleanup fails, the failure line names the step and retains the old connection’s observations.
+- Update in place with the panel off. Keep the port mapping and enrollment settings. Page changes can still briefly show **Connecting…**.
+
 ## 0.1.7
 
 - `dashboard_path` sets the starting view for enrollment and each fresh App start. You can then navigate within Home Assistant wherever the panel account has access. The App adds no dashboard or view restrictions.
