@@ -44,7 +44,7 @@ dashboard_path: "/dashboard-panel/home"
 | `panel_id` | Stable ID distinct from `user_id`. Use 1–64 ASCII letters, digits or `.` `_` `~` `-`, starting with a letter or digit. |
 | `login` | Panel username, not display name. Up to 128 UTF-8 bytes; no surrounding whitespace, control characters, slash or backslash. |
 | `user_id` | Panel user’s 32 lowercase hexadecimal ID digits, not a person ID. |
-| `dashboard_path` | Exact view path starting with `/`. Use nonempty segments of ASCII letters, digits, `_` or `-`. No origin, query, fragment or trailing slash. |
+| `dashboard_path` | Starting view for enrollment and each fresh App start. Use an exact path starting with `/` and nonempty segments of ASCII letters, digits, `_` or `-`. No origin, query, fragment or trailing slash. |
 
 First setup binds `panel_id`, `login`, `user_id` and `dashboard_path`. If they conflict later, restore the matching values. Setup cannot overwrite the binding.
 
@@ -86,7 +86,9 @@ In **Log**, use the latest line from the failed start:
 
 ### What to expect when the panel connects
 
-In 0.1.6, the App sends the initial image, waits for the second heartbeat exchange, then pauses briefly. It sends updates in order, one at a time, leaving room for heartbeats and touch. The App queues up to 256 KiB of update data and pauses reading from the renderer as the queue fills.
+You can navigate within Home Assistant wherever the panel account has access. The App does not restrict navigation to a list of dashboards or views. Opening a new page may briefly show **Connecting…** while the App replaces the display stream. A brief disconnect keeps the current page; restarting the App returns to `dashboard_path`.
+
+The App sends the initial image, waits for the second heartbeat exchange, then pauses briefly. It sends updates in order, one at a time, leaving room for heartbeats and touch. The App queues up to 256 KiB of update data and pauses reading from the renderer as the queue fills.
 
 Busy dashboards may lag. The App cannot tell how much space the panel has left or whether it has drawn an update. A slow panel can still disconnect.
 
@@ -131,7 +133,7 @@ Use original credentials, not URL-encoded text. The panel username and password 
 
 ## Updates and rollback
 
-- **Updating to 0.1.6?** Turn the panel off and update the App in place. Keep your port mapping and current firmware. If enrolled, leave `setup: false`.
+- **Updating to 0.1.7?** Turn the panel off and update the App in place. Keep your port mapping and current firmware. If enrolled, leave `setup: false`.
 - Keep the `#stable` repository, saved settings and browser profile. Do not uninstall. In **Settings → Apps**, select **↻ Check for updates**. Open **Guition Remote Dashboard → Info → Update** if offered. Review the changelog, select **Update** again and wait for the source build. Verify **Current version** matches the update you selected. If enrolled, keep `setup` off and repeat both normal starts.
 - After both starts pass, power on the panel. Check that the dashboard stays visible, taps reach the right controls and the panel reconnects without triggering a held control. Use harmless controls for these checks.
 - The App requests backup exclusion for its browser profile. If login is revoked or a restore lacks the profile, enroll the same account again. Investigate unexpected certificate changes. After confirmed replacement, repeat enrollment and update the pin. Rebuild and reflash privately if the pin or password changes.

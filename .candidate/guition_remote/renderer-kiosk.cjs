@@ -60,11 +60,12 @@ function createOwnedTouch(target, verify) {
   if (typeof target?.send !== 'function' || typeof verify !== 'function')
     throw Error('owned touch rejected');
   return Object.freeze({
-    async send(kind, x, y) {
+    async send(kind, x, y, current = () => true) {
       if (!['down', 'move', 'up'].includes(kind) ||
           !Number.isInteger(x) || !Number.isInteger(y) ||
           x < 0 || x >= 1280 || y < 0 || y >= 800 ||
-          await verify() !== true) throw Error('owned touch rejected');
+          current() !== true || await verify() !== true || current() !== true)
+        throw Error('owned touch rejected');
       const type = kind === 'down' ? 'touchStart' :
         kind === 'move' ? 'touchMove' : 'touchEnd';
       await target.send('Input.dispatchTouchEvent', {
@@ -72,8 +73,10 @@ function createOwnedTouch(target, verify) {
       });
     },
     // Interruption never turns a held contact into a release/tap.
-    cancel: () => target.send('Input.dispatchTouchEvent',
-      { type: 'touchCancel', touchPoints: [] })
+    async cancel() {
+      if (await verify() !== true) throw Error('owned touch rejected');
+      await target.send('Input.dispatchTouchEvent', { type: 'touchCancel', touchPoints: [] });
+    }
   });
 }
 

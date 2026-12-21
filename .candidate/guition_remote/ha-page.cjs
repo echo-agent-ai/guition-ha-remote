@@ -319,6 +319,7 @@ function createPageSession(options, cleanup) {
 // Serialized by Playwright into the existing main world. Nothing outside this
 // function is in scope there. Keep HA objects and unprojected results here.
 function install(identity) {
+  const navigating = identity?.navigation === true;
   // The proof owner passes its ID alone; Playwright accepts one page argument.
   const userId = typeof identity === 'string' ? identity : identity.userId;
   const expectedUrl = typeof identity === 'string' ?
@@ -331,10 +332,14 @@ function install(identity) {
     lost = true;
     resolve(false);
   }
-  function listen(target, events) {
+  function transition() {
+    lost = true;
+    resolve('transition');
+  }
+  function listen(target, events, handler = fault) {
     for (const event of events) {
-      target.addEventListener(event, fault);
-      removers.push(() => target.removeEventListener(event, fault));
+      target.addEventListener(event, handler);
+      removers.push(() => target.removeEventListener(event, handler));
     }
   }
   function close() {
@@ -373,10 +378,38 @@ function install(identity) {
     const socket = connection.socket;
     let launch;
     let ready = false;
-    listen(window, ['pagehide', 'popstate', 'hashchange', 'resize']);
-    listen(doc, ['visibilitychange', 'freeze']);
-    listen(connection, ['disconnected', 'ready', 'reconnect-error']);
-    listen(socket, ['close', 'error']);
+    if (navigating) {
+      listen(window, ['pagehide'], transition);
+      listen(doc, ['freeze'], transition);
+      listen(connection, ['disconnected', 'reconnect-error'], transition);
+      listen(socket, ['close', 'error'], transition);
+      listen(window, ['popstate', 'hashchange', 'resize', 'location-changed'], observe);
+      listen(doc, ['visibilitychange'], observe);
+      listen(connection, ['ready'], observe);
+      for (const name of ['pushState', 'replaceState']) {
+        const previous = window.history[name];
+        function change(...args) {
+          const value = previous.apply(this, args);
+          observe();
+          return value;
+        }
+        window.history[name] = change;
+        removers.push(() => {
+          if (window.history[name] === change) window.history[name] = previous;
+        });
+      }
+      const timer = window.setInterval(observe, 100);
+      removers.push(() => window.clearInterval(timer));
+    } else {
+      listen(window, ['pagehide', 'popstate', 'hashchange', 'resize']);
+      listen(doc, ['visibilitychange', 'freeze']);
+      listen(connection, ['disconnected', 'ready', 'reconnect-error']);
+      listen(socket, ['close', 'error']);
+    }
+    function observe() {
+      if (lost) return;
+      try { sample(true); } catch { fault(); }
+    }
     function absent() {
       const node = doc.getElementById('ha-launch-screen');
       if (node === null) {
@@ -391,6 +424,12 @@ function install(identity) {
     function sample(presenting = false) {
       check(!lost && doc === document && doc === window.document);
       const currentRoot = doc.querySelector('home-assistant');
+      if (navigating && (currentRoot !== root || currentRoot?.hass?.connection !== connection ||
+          connection.socket !== socket || socket.readyState !== 1 || !connection.connected ||
+          !currentRoot?.hass?.connected || doc.visibilityState !== 'visible' ||
+          doc.readyState === 'loading' ||
+          window.location.href !== expectedUrl || (ready && doc.getElementById('ha-launch-screen'))))
+        transition();
       if (presenting || ready) check(currentRoot === root);
       const hass = currentRoot.hass;
       const { innerWidth: width, innerHeight: height, location: { href: url } } = window;
@@ -415,7 +454,7 @@ function install(identity) {
           return 'absent';
         }
         // Yield one frame only. The owner must authorize the next lookup.
-        await new Promise(resolve => window.requestAnimationFrame(resolve));
+        if (!navigating) await new Promise(resolve => window.requestAnimationFrame(resolve));
         return 'present';
       } catch {
         fault();
@@ -428,7 +467,8 @@ function install(identity) {
         if (probe === 'snapshot1' || probe === 'snapshot2' || probe === 'snapshot3') return snapshot;
         check(probe === 'records' || probe === 'user' || (probe === 'liveUser' && ready));
         const type = probe === 'records' ? 'auth/refresh_tokens' : 'auth/current_user';
-        const value = await hass.callWS({ type });
+        const request = hass.callWS({ type });
+        const value = navigating ? await Promise.race([request, loss]) : await request;
         sample();
         return probe === 'records' ? records(value) : account(value);
       } catch {

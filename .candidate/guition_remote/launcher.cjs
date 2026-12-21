@@ -168,11 +168,11 @@ async function startOwnedPrivateGateway({
 }
 
 async function startOwnedProductController({ socket, binding, dashboard, original,
-  currentBinding, attempt, onLoss, onConfigured }) {
+  epoch, current, currentBinding, attempt, onLoss, onConfigured }) {
   const origin = 'http://homeassistant:8123';
   const WebSocket = createRequire('/app/browser_ctl.js')('ws');
   const transport = createHaTransport({ origin, WebSocket });
-  const prove = createHaProof({ origin, route: binding.dashboard_path,
+  const prove = createHaProof({ origin, route: epoch ? epoch.route : binding.dashboard_path,
     userId: binding.user_id, username: binding.login, ...transport });
   const stream = net.createConnection(socket);
   try {
@@ -181,8 +181,12 @@ async function startOwnedProductController({ socket, binding, dashboard, origina
       stream.once('connect', () => { clearTimeout(deadline); resolve(); });
       stream.once('error', () => { clearTimeout(deadline); reject(Error('product controller rejected')); });
     });
+    if (!current()) {
+      stream.destroy();
+      return;
+    }
     return createProductController({ socket: stream, binding, dashboard, original, attempt,
-      currentBinding, onLoss, onConfigured,
+      epoch, current, currentBinding, onLoss, onConfigured,
       authenticate: ({ username, password, signal }) => {
         const now = performance.now();
         return prove({ username, password, signal, deadline: now + 20000,
@@ -195,18 +199,18 @@ async function startOwnedProductController({ socket, binding, dashboard, origina
 }
 
 function makeOwnedProductDisplay({ binding, original, dashboard, display, attempt,
-  configured, onLoss, onPong, retireExpectedReceiver, onAuthenticatedRequest,
+  epoch, current, configured, onLoss, onPong, retireExpectedReceiver, onAuthenticatedRequest,
   profile, sustained, remoteHost }) {
   const origin = 'http://homeassistant:8123';
   const WebSocket = createRequire('/app/browser_ctl.js')('ws');
   const transport = createHaTransport({ origin, WebSocket });
-  const prove = createHaProof({ origin, route: binding.dashboard_path,
+  const prove = createHaProof({ origin, route: epoch ? epoch.route : binding.dashboard_path,
     userId: binding.user_id, username: binding.login, ...transport });
   return createProductDisplay({
     binding, profile, sustained, remoteHost, original, dashboard, display, attempt, configured, onLoss, onPong,
-    retireExpectedReceiver, onAuthenticatedRequest,
+    epoch, current, retireExpectedReceiver, onAuthenticatedRequest,
     ws: WebSocket,
-    createWitness: () => witnessAdapter(original, dashboard, binding),
+    createWitness: () => witnessAdapter(original, dashboard, binding, epoch),
     authenticate: ({ username, password, signal }) => {
       const now = performance.now();
       return prove({ username, password, signal, deadline: now + 20000,
@@ -484,7 +488,8 @@ async function kiosk(env, optionsText, ports) {
   let readyAt, diagnosticsClosed = false;
   let timer, stopping, kioskStartup, bridgeStartup, controllerStartup, gatewayStartup,
     receiverStartup, confirmations = 0, generation, initialGeneration, recovering,
-    rearm, recoveryTimer, returnTimer;
+    rearm, retiring, resumePending, recoveryTimer, returnTimer;
+  const navigable = remoteHost !== undefined;
   const interactive = env.GUITION_PRODUCT_INTERACTIVE === '1';
   const sustained = env.GUITION_PRODUCT_SUSTAINED === '1';
   let scratch, socket;
@@ -495,10 +500,14 @@ async function kiosk(env, optionsText, ports) {
       onLoss: () => fatal('bridge', 'bridge-lost') }));
     bridge = await bridgeStartup;
     scratch?.bridgeReady();
-    if (stopping || owned.loss() || (persistent && !dashboard.ready()))
+    if (stopping || owned.loss()) throw Error('bridge startup rejected');
+    if (recovering) return resume();
+    if (persistent && !dashboard.ready())
       throw Error('bridge startup rejected');
-    initialGeneration = generation = {};
-    await startGeneration(generation);
+    const epoch = navigable ? dashboard.epoch() : undefined;
+    if (navigable && (!epoch || !dashboard.current(epoch))) throw Error('dashboard rejected');
+    initialGeneration = generation = { epoch };
+    await (generation.startup = startGeneration(generation));
   }
 
   async function startSetup() {
@@ -601,7 +610,9 @@ async function kiosk(env, optionsText, ports) {
     stop(true).catch(() => { source.exitCode = 1; });
   }
   function current(owner) {
-    return !stopping && generation === owner && !owned.loss();
+    return !cancelled && !stopping && generation === owner && !owned.loss() &&
+      (!recovering || performance.now() - recovering.since < 30000) &&
+      (!navigable || dashboard.current(owner.epoch));
   }
   function receiverLoss(owner, reason, verifiedClose = false, detail) {
     if (!current(owner)) return;
@@ -609,40 +620,73 @@ async function kiosk(env, optionsText, ports) {
     const confirmed = confirmations >= 2 || (confirmations === 1 && verifiedClose === true);
     if (!interactive || !confirmed || reason !== 'transport-closed')
       return fatal('display', reason === 'product-refused' ? detail ?? reason : reason);
-    confirmations = 0;
-    recovering = true;
+    suspend('transport');
+  }
+  function suspend(trigger) {
+    if (cancelled || stopping || !bridgeStartup) return;
+    if (!recovering) {
+      recovering = { trigger, since: performance.now() };
+      recoveryTimer = setTimeout(() => fatal('recovery', 'recovery-timeout'), 30000);
+    }
+    // The page has already revoked this epoch. Retire by owner reference,
+    // not current(), and disarm the private connection in the same turn.
+    const old = generation;
+    if (!old) return;
     generation = null;
-    clearTimeout(recoveryTimer);
-    recoveryTimer = setTimeout(() => fatal('recovery', 'recovery-timeout'), 30000);
-    // Withdraw the old generation synchronously; no callback from it can
-    // grant a lease or terminate the replacement.
-    const old = { attempt, productDisplay, receiver, controller };
+    confirmations = 0;
     try {
-      old.controller.armRetirement(panelNumber);
+      old.productDisplay.withdraw?.();
+      const stage = old.controller?.stage?.();
+      old.registered = old.configured || stage === 'configured' || trigger === 'transport';
+      if (old.registered) old.controller.armRetirement(panelNumber);
+      else if ((old.controller && !['waiting', 'request', 'proof', 'page-witness'].includes(stage)) ||
+          old.attempt.verified()) throw Error();
       old.attempt.close();
+      old.drained = Promise.resolve(old.productDisplay.close()).catch(() => false);
+      retiring = old;
     } catch { return fatal('recovery', 'retirement-failed'); }
+    resume();
+  }
+  function resume() {
+    if (!bridge || !recovering || stopping || cancelled || generation) return;
+    if (rearm) {
+      resumePending = true;
+      return;
+    }
     rearm = (async () => {
-      try {
-        if (await old.productDisplay.close() !== true) throw Error();
-        await old.receiver.close();
+      // A newer page may have arrived while starting the controller or
+      // listener. Always join that start and retire it before trying again.
+      const old = retiring;
+      if (old) {
+        if (await old.drained !== true) throw Error();
+        await old.startup;
+        await old.receiver?.close();
         receiver = receiverStartup = undefined;
-        await old.controller.close();
+        await old.controller?.close();
         controller = controllerStartup = undefined;
-        productDisplay = attempt = undefined;
-        if (stopping || owned.loss()) return;
-        if (++panelNumber > 0xffffffff) throw Error();
-        const next = {};
-        generation = next;
-        confirmations = 0;
-        await startGeneration(next, true);
-        if (!stopping && !current(next)) throw Error();
-      } catch { fatal('recovery', generation ? 'rearm-failed' : 'retirement-failed'); }
-      finally { rearm = undefined; }
-    })();
+        productDisplay = attempt = retiring = undefined;
+        if (old.registered && ++panelNumber > 0xffffffff) throw Error();
+      }
+      if (stopping || cancelled || owned.loss()) return;
+      const epoch = navigable ? dashboard.epoch() : undefined;
+      if (navigable && (!epoch || !dashboard.current(epoch))) return;
+      if (performance.now() - recovering.since >= 30000)
+        return fatal('recovery', 'recovery-timeout');
+      const next = generation = { epoch };
+      await (next.startup = startGeneration(next, true));
+    })().catch(() => fatal('recovery', retiring ? 'retirement-failed' : 'rearm-failed'))
+      .finally(() => {
+        rearm = undefined;
+        if (resumePending) {
+          resumePending = false;
+          resume();
+        }
+      });
   }
   async function startGeneration(owner, fresh = false) {
+    const authority = { epoch: owner.epoch, current: () => current(owner) };
     productDisplay = makeProductDisplay({
-      binding: productBinding, remoteHost,
+      ...authority, binding: productBinding, remoteHost,
       profile: interactive ? 'product-interactive-v1' : 'product-display-v1',
       sustained,
       original: owned.original, dashboard, display: owned.display,
@@ -650,9 +694,17 @@ async function kiosk(env, optionsText, ports) {
       onPong: number => {
         if (!current(owner)) return;
         confirmations = number;
-        if (fresh && number >= 2) {
-          recovering = false;
+        if (fresh && recovering && number >= 2) {
+          const elapsed = Math.floor(performance.now() - recovering.since);
+          if (!Number.isFinite(elapsed) || elapsed < 0 || elapsed >= 30000)
+            return fatal('recovery', 'recovery-timeout');
+          const { trigger } = recovering;
+          recovering = undefined;
           clearTimeout(recoveryTimer);
+          if (readyAt !== undefined && !diagnosticsClosed) {
+            try { announce(`guition kiosk recovered: trigger=${trigger} elapsed_ms=${elapsed}`); }
+            catch { /* Reporting cannot interrupt the stream. */ }
+          }
         }
       },
       retireExpectedReceiver: () => {
@@ -673,7 +725,7 @@ async function kiosk(env, optionsText, ports) {
     });
     owner.productDisplay = productDisplay;
     attempt = beginAttempt({ binding: productBinding,
-      onNative: bytes => owner.productDisplay.onNative(bytes),
+      onNative: bytes => { if (current(owner)) owner.productDisplay.onNative(bytes); },
       onLoss: (reason, accepted) => {
         if (!current(owner)) return;
         if (interactive && confirmations >= 2 && accepted === true &&
@@ -684,35 +736,39 @@ async function kiosk(env, optionsText, ports) {
       } });
     owner.attempt = attempt;
     if (!current(owner)) throw Error('product attempt rejected');
-    controllerStartup = Promise.resolve(startController({ socket,
+    controllerStartup = Promise.resolve(startController({ socket, ...authority,
       binding: productBinding, dashboard, original: owned.original,
       currentBinding: readBinding, attempt,
-      onConfigured: () => { if (current(owner)) owner.productDisplay.onConfigured(); },
+      onConfigured: () => {
+        if (!current(owner)) return;
+        owner.configured = true;
+        owner.productDisplay.onConfigured();
+      },
       onLoss: () => { if (current(owner)) fatal('controller', 'controller-lost'); } }));
     controller = await controllerStartup;
     owner.controller = controller;
-    if (fresh && stopping) return;
-    if (!current(owner)) throw Error('product controller rejected');
+    if (!current(owner)) return;
     if (!gateway) {
       gatewayStartup = Promise.resolve(startGateway());
       gateway = await gatewayStartup;
-      if (!current(owner)) throw Error('gateway startup rejected');
+      if (!current(owner)) return;
     }
     receiverStartup = Promise.resolve(startReceiver({ owner: productDisplay, [panelHost]: remoteHost,
       onLoss: () => { if (current(owner)) fatal('listener', 'listener-lost'); } }));
     receiver = await receiverStartup;
     owner.receiver = receiver;
-    if (fresh && stopping) return;
-    if (!current(owner)) throw Error('product receiver rejected');
   }
   function stop(failed = false, enrolled = false) {
     diagnosticsClosed = true;
     if (!enrolled) cancelled = true;
     if (failed) source.exitCode = 1;
     if (!stopping) stopping = (async () => {
+      generation = null;
       clearTimeout(timer);
       clearTimeout(recoveryTimer);
       clearTimeout(returnTimer);
+      try { if (!retiring) productDisplay?.withdraw?.(); }
+      catch { source.exitCode = 1; }
       if (setupOwner) {
         try { await setupOwner.close(); }
         catch { source.exitCode = 1; }
@@ -781,6 +837,11 @@ async function kiosk(env, optionsText, ports) {
       if (setupOnly) return await startSetup();
       dashboard = makeProductPage({ original: owned.original, binding: productBinding,
         origin,
+        ...(navigable ? { startPath: productBinding.dashboard_path,
+          onSuspend: reason => suspend(reason === 'navigation' ? 'navigation' : 'page'),
+          onReady: epoch => {
+            if (!stopping && recovering && dashboard.current(epoch)) resume();
+          } } : {}),
         onLoss: () => fatal('dashboard', 'dashboard-lost') });
       if (persistent) awaitPanelLogin();
       else {

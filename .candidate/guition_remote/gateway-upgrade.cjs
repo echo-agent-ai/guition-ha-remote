@@ -460,6 +460,25 @@ function upgradePublic(ws, stream, key, F, hooks) {
 function openPublic(ws, stream, key, F, hooks, taps) {
   let peer, socket, pending;
   let stopped = false;
+  let writing, sending;
+  function current() {
+    try { return !stopped && (hooks.current === undefined || hooks.current() === true); }
+    catch { return false; }
+  }
+  // Aborting a logical send does not join the underlying stream callback.
+  // Duplex serializes _write, so only one such callback can be outstanding.
+  function issueRaw(bytes, done) {
+    if (!current() || !live(stream)) return done(failure());
+    let drained;
+    writing = new Promise(resolve => { drained = resolve; });
+    const finish = error => {
+      drained();
+      writing = undefined;
+      done(error);
+    };
+    try { stream.write(bytes, finish); }
+    catch { finish(failure()); }
+  }
   let ingressClean = () => true;
   function abort() {
     if (stopped) return;
@@ -498,7 +517,7 @@ function openPublic(ws, stream, key, F, hooks, taps) {
     stream.on('end', () => transportLost('end'));
     stream.on('close', () => transportLost('close'));
     check(validKey(key) && Number.isInteger(F) && F >= 0 && F <= 0xffffffff);
-    check(live(stream) && queued(stream) === 0);
+    check(current() && live(stream) && queued(stream) === 0);
     const server = new ws.WebSocketServer({
       noServer: true, autoPong: false, perMessageDeflate: false,
       maxPayload: MAX_READ, maxFragments: 256, maxBufferedChunks: 256
@@ -513,15 +532,15 @@ function openPublic(ws, stream, key, F, hooks, taps) {
     socket = new Duplex({
       read() {},
       write(bytes, encoding, done) {
-        if (stopped || !live(stream)) return done(failure());
+        if (!current() || !live(stream)) return done(failure());
         const first = !upgraded;
         if (first) {
           if (!bytes.equals(expected) || queued(stream)) return done(failure());
           upgraded = true;
         }
-        if (!taps) return stream.write(bytes, done);
+        if (!taps) return issueRaw(bytes, done);
         try {
-          taps.write(first ? 'upgrade' : 'transport', cb => stream.write(bytes, cb), done);
+          taps.write(first ? 'upgrade' : 'transport', cb => issueRaw(bytes, cb), done);
         } catch { done(failure()); }
       }
     });
@@ -548,31 +567,36 @@ function openPublic(ws, stream, key, F, hooks, taps) {
         } catch { fail(); }
       });
     });
-    check(peer && upgraded && !stopped && live(stream));
+    check(peer && upgraded && current() && live(stream));
   } catch {
     fail();
     throw failure();
   }
 
   function write(bytes, pong) {
-    if (stopped) return Promise.resolve(false);
+    if (!current()) return Promise.resolve(false);
     return new Promise(resolve => {
       try {
         check(!pending && live(stream) && Buffer.isBuffer(bytes) &&
           (pong ? bytes.length === 20 : bytes.length > 0 && bytes.length <= MAX_READ));
         pending = resolve;
+        let completed;
+        sending = new Promise(resolve => { completed = resolve; });
         const done = error => {
+          completed();
+          sending = undefined;
           // A queued EOF can revoke the connection after a successful write.
-          if (!error && !stopped && pending === resolve) {
+          if (!error && current() && pending === resolve) {
             if (pong) report(hooks, 'pong-written');
             else report(hooks, 'binary-written', bytes.length);
           }
           if (error) fail('error', 'write');
-          else if (stopped || !live(stream)) fail();
+          else if (!current() || !live(stream)) fail();
           pending = null;
           resolve(!stopped);
         };
         function issue(cb) {
+          if (!current() || !live(stream)) return cb(failure());
           if (pong) peer.pong(bytes, false, cb);
           else peer.send(bytes, { binary: true, compress: false, fin: true, mask: false }, cb);
         }
@@ -584,7 +608,8 @@ function openPublic(ws, stream, key, F, hooks, taps) {
       }
     });
   }
-  return { sendBinary: bytes => write(bytes, false), pong: bytes => write(bytes, true), abort };
+  return { sendBinary: bytes => write(bytes, false), pong: bytes => write(bytes, true),
+    abort, drained: () => Promise.all([writing, sending]) };
 }
 
 // One private owner per attempt, bound before traffic. These observations

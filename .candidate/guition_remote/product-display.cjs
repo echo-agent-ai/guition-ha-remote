@@ -16,7 +16,7 @@ const startupQuietMs = 300;
 const updateGapMs = 20;
 
 function createProductDisplay({ binding, profile = 'product-display-v1', sustained = false,
-  attempt, configured, original, dashboard, display, remoteHost,
+  attempt, configured, original, dashboard, display, remoteHost, epoch, current,
   checkScreen = checkProductScreen, checkContinuity = checkProductContinuity,
   nativeReader = checkedNativeReader, onLoss,
   retireExpectedReceiver, onAuthenticatedRequest,
@@ -28,7 +28,10 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
     }
   }, onPong = () => {} }) {
   const lan = remoteHost !== undefined;
-  if ((lan && (!sustained || !validRemoteHost(remoteHost))) ||
+  if ((current !== undefined && typeof current !== 'function') ||
+      ((epoch !== undefined || (lan && current !== undefined)) &&
+       (typeof epoch?.route !== 'string' || !epoch.route || typeof current !== 'function')) ||
+      (lan && (!sustained || !validRemoteHost(remoteHost))) ||
       !['product-display-v1', 'product-interactive-v1'].includes(profile) ||
       typeof sustained !== 'boolean' ||
       (sustained && (profile !== 'product-interactive-v1' ||
@@ -44,7 +47,9 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
   if (profile === 'product-interactive-v1' &&
       (typeof original.touch !== 'function' ||
        typeof original.touchCancel !== 'function')) throw Error('product display rejected');
-  let stopped = false, faulted = false, full = false, frozen = false, frame;
+  let stopped = false, faulted = false, full = false, frozen = false, frame, closing;
+  let cleanupSafe = true;
+  const active = () => !stopped && !faulted && !receiverClosed && (!current || current() === true);
   let expectedClose = false, receiverClosed = false, receiverRetired = false;
   let phase = 'setup', admissionFailure;
   let firstFailure, prepareFailure, pongCompleted = false, renewalUntil;
@@ -117,7 +122,7 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
     catch { failedCheck ??= fallback; }
   }
   function live(identify = false, waiting = false) {
-    if (stopped || faulted || receiverClosed) return false;
+    if (!active()) return false;
     const link = attempt();
     if (link?.verified() !== true) {
       if (!waiting) privateFailure(link, 'identity-refused');
@@ -146,7 +151,8 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
   const input = profile === 'product-interactive-v1' ? createProductInput({
     current: inputCurrent,
     check: () => prepare(false),
-    dispatch: (kind, x, y) => original.touch(kind, x, y),
+    dispatch: (kind, x, y, allowed) => current ?
+      original.touch(kind, x, y, allowed) : original.touch(kind, x, y),
     cancel: () => original.touchCancel(),
     onLoss: () => fault('input-refused')
   }) : null;
@@ -257,7 +263,7 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
     old?.cancel?.();
   }
   function eligible() {
-    return !stopped && !faulted && !receiverClosed && !terminalCheck && !expectedClose &&
+    return active() && !terminalCheck && !expectedClose &&
       confirmations >= 2 && !renewalPending && updates.length > 0;
   }
   function leaseTime() {
@@ -284,7 +290,7 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
     let success;
     try { success = await submission; }
     catch (error) { failedCheck ??= 'update-completion'; throw error; }
-    if (stopped || faulted || receiverClosed || terminalCheck) return;
+    if (!active() || terminalCheck) return;
     if (success !== true) {
       failedCheck ??= 'update-completion';
       throw Error();
@@ -344,8 +350,8 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
     finally { pumping = false; }
   }
   const parser = nativeReader('D', { profile: 'product-display-v1',
-    origin: 'http://homeassistant:8123', path: binding.dashboard_path }, packet => {
-    if (stopped || faulted) throw Error('product display rejected');
+    origin: 'http://homeassistant:8123', path: epoch ? epoch.route : binding.dashboard_path }, packet => {
+    if (!active()) throw Error('product display rejected');
     if (!full) {
       frame ??= packet.id;
       baselineBytes += packet.bytes.length;
@@ -384,6 +390,7 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
   function onNative(bytes) {
     if (stopped || faulted) throw Error('product display rejected');
     if (terminalCheck || receiverClosed) return;
+    if (!active()) throw Error('product display rejected');
     if (!full) phase = 'native-stream';
     try {
       parser.push(bytes);
@@ -421,13 +428,13 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
       if (fullScreen) {
         await requireCheck('identity-refused', () => original.verify());
         if (!live(true)) throw Error();
-        await requireCheck('dashboard-refused', () => dashboard.check());
+        await requireCheck('dashboard-refused', () => epoch ? dashboard.check(epoch) : dashboard.check());
         if (!live(true)) throw Error();
       }
       const screen = fullScreen ? checkScreen : checkContinuity;
       await requireCheck('screen-refused', () => screen({
-        original, dashboard, display, binding, backing,
-        onBacking: value => { if (!backing) backing = value; },
+        original, dashboard, display, binding, backing, epoch, current: active,
+        onBacking: value => { if (active() && !backing) backing = value; },
         onFailure: code => { if (codes.has(code)) prepareFailure ??= code; }
       }));
       if (!live(true)) throw Error();
@@ -436,14 +443,14 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
     } catch { throw Error('product display rejected'); }
   }
   async function awaitReady() {
-    while (!stopped && !faulted) {
+    while (active()) {
       if (full && live(false, true)) return;
       await new Promise(resolve => { wake = resolve; });
     }
     throw Error('product display rejected');
   }
   function accept(socket) {
-    if (stopped || faulted || external || typeof authenticate !== 'function' ||
+    if (!active() || external || typeof authenticate !== 'function' ||
         typeof createWitness !== 'function' || typeof upgrade !== 'function' ||
         (!ws && upgrade === upgradePublic) ||
         !socket?.encrypted ||
@@ -460,7 +467,7 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
     timer = setTimeout(() => fault('deadline-pre-pong'), 30000);
     function readRequest() {
       try {
-        if (stopped || faulted || socket.readableLength > 4096 ||
+        if (!active() || socket.readableLength > 4096 ||
             socket.readableLength === 0) return;
         const submission = reader.push(socket.read(socket.readableLength));
         if (!submission) return;
@@ -480,31 +487,38 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
         admissionFailure = 'dashboard-refused';
         throw Error();
       }
-      if (controller.signal.aborted) throw Error();
+      if (!active() || controller.signal.aborted) throw Error();
       admissionFailure = 'auth-refused';
-      proof = await authenticate({ username: submission.username,
-        password: submission.password, signal: controller.signal });
-      if (typeof proof?.witness !== 'function' || typeof proof.discard !== 'function')
-        throw Error();
+      try {
+        proof = await authenticate({ username: submission.username,
+          password: submission.password, signal: controller.signal });
+      } finally {
+        // A missing proof cannot distinguish refused credentials from failed revocation.
+        if (typeof proof?.witness !== 'function' || typeof proof.discard !== 'function')
+          cleanupSafe = false;
+      }
+      if (!active() || !cleanupSafe) throw Error();
       if (lan) phase = 'receiver-witness';
       admissionFailure = 'witness-refused';
       witness = await createWitness();
-      if (await proof.witness(witness) !== true) throw Error();
+      if (!active() || await proof.witness(witness) !== true || !active()) throw Error();
       admissionFailure = 'proof-cleanup';
     } finally {
-      proof?.discard();
-      await witness?.close();
+      try { proof?.discard(); } catch { cleanupSafe = false; }
+      try { await witness?.close(); } catch { cleanupSafe = false; }
+      if (!cleanupSafe) throw Error();
     }
-    if (stopped || faulted) throw Error();
+    if (!active()) throw Error();
     if (onAuthenticatedRequest) {
       if (lan) phase = 'private-open';
       admissionFailure = 'private-open-refused';
       await onAuthenticatedRequest(submission.password);
+      if (!active()) throw Error();
       if (lan && phase === 'private-open') phase = 'await-frame';
     }
-    if (stopped || faulted) throw Error();
     admissionFailure = undefined;
     await awaitReady();
+    if (!active()) throw Error();
     phase = 'receiver-screen';
     await prepare();
     if (!live()) throw Error();
@@ -532,14 +546,14 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
         phase = 'renewal-check';
         renewalUntil = until;
         pongCompleted = false;
-        if ((!sustained && number > 30) || clock.now() >= until) return false;
+        if (!active() || (!sustained && number > 30) || clock.now() >= until) return false;
         if (input) await input.serialize(() => prepare(false));
         else await prepare(false);
         return live() && clock.now() < until;
       },
       async writePong(bytes, until) {
         const perform = async () => {
-          if (await peer.pong(bytes) !== true) return false;
+          if (!live() || clock.now() >= until || await peer.pong(bytes) !== true || !active()) return false;
           pongCompleted = true;
           if (!live() || clock.now() >= until) return false;
           phase = 'post-pong-check';
@@ -553,6 +567,7 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
         return input ? input.serialize(perform) : perform();
       },
       onLease(number, until) {
+        if (!active()) return;
         if (terminalCheck) {
           if (number !== 2 || !live(true)) return fault();
           return fault('transport-closed', true);
@@ -567,6 +582,7 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
         if (number >= 2) confirmedUntil = until;
         phase = number === 1 ? 'confirmed-1' : number === 2 ? 'confirmed-2' : 'renewed';
         onPong(number);
+        if (!active()) return;
         if (lan) {
           renewalPending = false;
           if (number === 2) nextUpdate = clock.now() + startupQuietMs;
@@ -575,9 +591,11 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
       }
     });
     peer = upgrade(ws, external, submission.key, frame, {
+      current: () => active() && !terminalCheck,
       now: clock.now, fail: publicLoss, firstLease, observe,
       canPing: () => !terminalCheck && !stopped && !faulted && lease.canPing() && live(),
       ping: (payload, receivedAt) => {
+        if (!active() || terminalCheck) return;
         if (lan) renewalPending = true;
         void lease.ping(payload, receivedAt).catch(fault);
       },
@@ -601,9 +619,10 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
     phase = 'baseline-written';
     if (!lan) attempt().pause();
   }
-  async function close() {
-    const verified = !terminalCheck || await terminalCheck;
+  function withdraw() {
+    if (stopped) return;
     stopped = true;
+    settleTerminal?.(false);
     cancelUpdate();
     input?.withdraw();
     controller.abort();
@@ -615,9 +634,22 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
     baseline.length = 0;
     updates.length = 0;
     updateBytes = 0;
-    const inputSafe = await input?.close();
-    try { await pending; } catch { /* Already withdrawn. */ }
-    return verified && inputSafe !== false;
+  }
+  async function join() {
+    const verified = !terminalCheck || await terminalCheck;
+    withdraw();
+    let timeout;
+    try {
+      const writes = Promise.race([
+        Promise.resolve(peer?.drained?.()).then(() => true),
+        new Promise(resolve => { timeout = setTimeout(() => resolve(false), 750); })
+      ]);
+      const [inputSafe, written] = await Promise.all([input?.close(), writes, pending]);
+      return verified && inputSafe !== false && written && cleanupSafe;
+    } finally { clearTimeout(timeout); }
+  }
+  function close() {
+    return closing ??= join();
   }
   function allowReceiverClose() {
     if (!live() || confirmations < 2 || !peer || expectedClose ||
@@ -625,7 +657,7 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
       throw Error('product display rejected');
     expectedClose = true;
   }
-  return Object.freeze({ onNative, onConfigured: signalReady, accept, prepare, close, observations,
+  return Object.freeze({ onNative, onConfigured: signalReady, accept, prepare, withdraw, close, observations,
     allowReceiverClose, receiverStopped: () => receiverRetired,
     frame: () => frame, phase: () => phase, stage: () => firstFailure ?? phase, baseline: () => baseline.slice(),
     updates: () => updates.slice(), live: () => !terminalCheck && live(),

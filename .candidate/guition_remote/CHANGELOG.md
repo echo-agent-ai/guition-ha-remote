@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.7
+
+- `dashboard_path` sets the starting view for enrollment and each fresh App start. You can then navigate within Home Assistant wherever the panel account has access. The App adds no dashboard or view restrictions.
+- A brief disconnect keeps the current page. Opening a new page may briefly show **Connecting…**.
+- Update in place with the panel off. Keep your settings, port mapping, browser profile and firmware. If enrolled, leave `setup: false` and check both normal starts before powering the panel.
+
 ## 0.1.6
 
 - After the initial image, the App waits for the second heartbeat exchange before sending screen updates. It sends queued updates in order, leaving time for heartbeats and touch. Busy dashboards may take longer to catch up.
