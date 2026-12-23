@@ -316,6 +316,193 @@ function createPageSession(options, cleanup) {
   return { run, runFacts, lose, retireB, dispose, subscribe };
 }
 
+// One handle per main document. Keep DOM references in the page across SPA
+// epoch changes: sampling the old view *after* pushState can miss the commit.
+function trackOutlet() {
+  const root = document.querySelector('home-assistant');
+  let active, outgoing;
+  const visible = node => {
+    if (!node.isConnected || node.closest('[hidden],[inert],[aria-hidden=true]')) return false;
+    const style = window.getComputedStyle(node);
+    return style.display !== 'none' && style.visibility === 'visible' && Number(style.opacity) > 0;
+  };
+  function find(parent, selector) {
+    return [parent, parent?.shadowRoot].flatMap(tree =>
+      Array.from(tree?.querySelectorAll?.(selector) ?? []).filter(visible));
+  }
+  function one(parent, selector) {
+    const nodes = find(parent, selector);
+    if (nodes.length === 1) return nodes[0];
+  }
+  function laidOut(node) {
+    if (!node || !visible(node)) return false;
+    return inViewport(node.getBoundingClientRect());
+  }
+  function inViewport(box) {
+    return box.width > 0 && box.height > 0 && box.bottom > 0 && box.right > 0 &&
+      box.top < window.innerHeight && box.left < window.innerWidth;
+  }
+  // A sized layout or skeleton alone says nothing about the destination.
+  function renderedNode(node, path) {
+    if (node.nodeType === 3 && node.textContent.trim()) {
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      if (inViewport(range.getBoundingClientRect())) return node;
+    }
+    if (node.nodeType !== 1 || !visible(node) ||
+        node.matches('script,style,template,ha-spinner,ha-circular-progress,[role=progressbar],[aria-busy=true]'))
+      return;
+    if (node.localName === 'img' && node.complete && node.naturalWidth && laidOut(node)) return node;
+    // Keep each slot and shadow host on the successful branch. Flattening
+    // or walking parentNode from the leaf can lose intervening components.
+    const assigned = node.localName === 'slot' ? node.assignedNodes() : null;
+    const children = assigned?.length ? assigned : (node.shadowRoot ?? node).childNodes;
+    for (const child of children) {
+      const rendered = renderedNode(child, path);
+      if (rendered) {
+        path?.push(node);
+        return rendered;
+      }
+    }
+  }
+  function activePanel() {
+    const main = one(root, 'home-assistant-main');
+    const resolver = one(main, 'partial-panel-resolver');
+    if (!resolver) return;
+    const panels = find(resolver, '*').filter(node => node.localName.startsWith('ha-panel-'));
+    if (panels.length === 1) return panels[0];
+  }
+  function selection() {
+    const panel = activePanel();
+    if (!panel) return;
+    const { prefix, path } = panel.route ?? {};
+    if (typeof prefix !== 'string' || typeof path !== 'string' ||
+        (prefix + path).replace(/\/$/, '') !== window.location.pathname.replace(/\/$/, '')) return;
+    let hui, view = panel, content, index, config;
+    if (panel.localName === 'ha-panel-lovelace') {
+      hui = one(panel, 'hui-root');
+      view = one(hui, 'hui-view');
+      if (!view) return;
+      index = view.index ?? hui.lovelace?.current_view;
+      config = hui.lovelace?.config?.views?.[index];
+      const target = path.replace(/^\//, '') || '0';
+      if (!Number.isInteger(index) || !config || (hui.lovelace.current_view !== undefined &&
+          hui.lovelace.current_view !== index) ||
+          (target !== String(index) && target !== config.path)) return;
+      const layouts = [view, view.shadowRoot].flatMap(tree =>
+        Array.from(tree?.children ?? []).filter(node => node.localName.endsWith('-view') && visible(node)));
+      if (layouts.length !== 1) return;
+      content = layouts[0];
+    } else {
+      content = one(panel, 'main, [role=main], #content') ??
+        one(panel, ':scope > :not(style,script,link,header,ha-top-app-bar-fixed)');
+    }
+    if (!laidOut(content) || /spinner|progress|loading/.test(content.localName) ||
+        content.matches('[aria-busy=true]') ||
+        find(content, 'ha-spinner, ha-circular-progress, [role=progressbar], [aria-busy=true]').length) return;
+    const renderPath = [];
+    const rendered = renderedNode(content, renderPath);
+    if (!rendered) return;
+    const cards = find(content, 'hui-card').filter(laidOut);
+    const configs = [...(config?.cards ?? []),
+      ...(config?.sections ?? []).flatMap(section => section.cards ?? [])];
+    return { panel, hui, view, content, rendered, renderPath, index, cards, configs,
+      bindings: cards.map(card => card.config) };
+  }
+  function committed(selected, prior) {
+    if (!prior) return false;
+    if (selected.content !== prior.content) return true;
+    // On layout reuse require an actual mount bound to the selected view's
+    // card configuration, not a sensor update or replacement in the old view.
+    return !prior.rendered.isConnected && selected.cards.length > 0 &&
+      selected.cards.every(card => !prior.cards.includes(card) && renderedNode(card) &&
+        selected.configs.includes(card.config) && !prior.configs.includes(card.config));
+  }
+  function same(a, b) {
+    return !!a && !!b && a.panel === b.panel && a.view === b.view &&
+      a.content === b.content && a.rendered === b.rendered && a.index === b.index &&
+      a.renderPath.length === b.renderPath.length &&
+      a.renderPath.every((node, i) => node === b.renderPath[i]) &&
+      a.cards.length === b.cards.length &&
+      a.cards.every((card, i) => card === b.cards[i] && a.bindings[i] === b.bindings[i]);
+  }
+  function current(state) {
+    return state === active && window.location.href === state.url && root.isConnected;
+  }
+  function stop() {
+    if (!active) return;
+    window.clearInterval(active.timer);
+    active.resolve(false);
+    active = undefined;
+  }
+  // HA replaces a dashboard root with its configured first view between
+  // removing the old panel and mounting hui-view. This gap is not a commit.
+  function defaultViewRedirect(event) {
+    if (event.navigationType !== 'replace' || !outgoing ||
+        outgoing.content.isConnected || outgoing.rendered.isConnected) return false;
+    const panel = activePanel();
+    if (panel?.localName !== 'ha-panel-lovelace') return false;
+    const { prefix, path } = panel.route ?? {};
+    if (path !== '' || !/^\/[^/]+$/.test(prefix) ||
+        window.location.pathname.replace(/\/$/, '') !== prefix) return false;
+    const hui = one(panel, 'hui-root');
+    const first = hui?.lovelace?.config?.views?.[0]?.path;
+    return typeof first === 'string' && /^[^/?#]+$/.test(first) &&
+      event.destination.url === window.location.origin + prefix + '/' + first &&
+      !hui.querySelector('hui-view') && !hui.shadowRoot?.querySelector('hui-view');
+  }
+  // Chromium fires navigate synchronously before history changes. The
+  // document handle survives epoch retirement: even two pushStates in one
+  // task must snapshot the intervening outlet before its route is replaced.
+  window.navigation?.addEventListener('navigate', event => {
+    if (event.destination.url === window.location.href) return;
+    const selected = selection();
+    if (selected || !defaultViewRedirect(event)) outgoing = selected;
+  });
+  function arm({ url, version, fresh }) {
+    stop();
+    const state = active = { url, version, fresh, prior: outgoing };
+    state.loss = new Promise(resolve => { state.resolve = resolve; });
+    function observe() {
+      if (!current(state)) return stop();
+      const selected = selection();
+      if (state.painted && !same(selected, state.painted)) return stop();
+      if (selected) outgoing = selected;
+    }
+    state.timer = window.setInterval(observe, 100);
+    observe();
+  }
+  async function paint(version) {
+    const state = active;
+    if (state?.version !== version) return false;
+    const frame = () => Promise.race([state.loss,
+      new Promise(resolve => window.requestAnimationFrame(resolve))]);
+    while (current(state)) {
+      const selected = selection();
+      if (selected && (state.fresh || committed(selected, state.prior))) {
+        const components = new Set([selected.panel, selected.hui, selected.view, selected.content,
+          selected.rendered, ...selected.renderPath, ...selected.cards]);
+        const completed = await Promise.race([state.loss,
+          Promise.all(Array.from(components, node => node?.updateComplete))]);
+        if (!current(state)) return false;
+        if (!completed.includes(false) && same(selected, selection())) {
+          await frame();
+          await frame();
+          if (current(state) && same(selected, selection())) {
+            state.painted = outgoing = selected;
+            return true;
+          }
+        }
+      }
+      await frame();
+    }
+    return false;
+  }
+  return { arm, paint, stop,
+    monitor: version => active?.version === version && active.loss,
+    verify: version => active?.version === version && current(active) && same(active.painted, selection()) };
+}
+
 // Serialized by Playwright into the existing main world. Nothing outside this
 // function is in scope there. Keep HA objects and unprojected results here.
 function install(identity) {
@@ -540,5 +727,5 @@ function createHaPage(options) {
   return Object.freeze({ start, facts, check, retireB: session.retireB, dispose: session.dispose });
 }
 
-module.exports = { createHaPage, createPageSession, requirePage, exact, evaluations,
+module.exports = { createHaPage, createPageSession, requirePage, exact, evaluations, trackOutlet,
   install, validateResult };

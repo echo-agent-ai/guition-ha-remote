@@ -6,7 +6,7 @@
 
 ## First installation
 
-- Use an **amd64** Supervisor host and the **original JC8012P4A1** (pre-v3 ESP32-P4 rev 1.3, not V2). Keep a known-good panel image, configuration and restore instructions. Leave the panel off until both App starts pass.
+- Use an **amd64** Supervisor host. Match the firmware to your hardware: the **original JC8012P4A1** (pre-v3 ESP32-P4 rev 1.3, not V2) and **V3** require different images. Keep a known-good panel image, configuration and restore instructions. Leave the panel off until both App starts pass.
 - Require administrator-only **Open Web UI** through Supervisor Ingress. The App must reach Core at `http://homeassistant:8123` on one private IPv4 address. Allow only the panel to reach the mapped port on your trusted network. Never publish Ingress port 8099.
 - Stop any local copy and disable its automatic start. The repository App needs its own enrollment. Do not copy browser profiles or assume the old certificate still applies.
 
@@ -86,7 +86,9 @@ In **Log**, use the latest line from the failed start:
 
 ### What to expect when the panel connects
 
-You can navigate within Home Assistant wherever the panel account has access. The App does not restrict navigation to a list of dashboards or views. Opening a new page may briefly show **Connecting…** while the App replaces the display stream. A brief disconnect keeps the current page; restarting the App returns to `dashboard_path`.
+You can navigate within Home Assistant wherever the panel account has access. The App does not restrict navigation to a list of dashboards or views. A brief disconnect keeps the current page; restarting the App returns to `dashboard_path`.
+
+With matching V3 navigation firmware, opening the menu leaves the display on. Selecting another page keeps the panel connected to the same signed-in browser. The screen goes dark while the new page loads instead of showing **Connecting…**. Legacy v1 firmware still works but may show **Connecting…** while the App replaces the display stream.
 
 The App sends the initial image, waits for the second heartbeat exchange, then pauses briefly. It sends updates in order, one at a time, leaving room for heartbeats and touch. The App queues up to 256 KiB of update data and pauses reading from the renderer as the queue fills.
 
@@ -133,10 +135,11 @@ Use original credentials, not URL-encoded text. The panel username and password 
 
 ## Updates and rollback
 
-- **Updating to 0.1.8?** Turn the panel off and update the App in place. Keep your port mapping. This App update does not require a firmware change. If enrolled, leave `setup: false`.
+- **Update the App to 0.1.9 first.** Keep the previous App, configuration and matching panel image for rollback. Turn the panel off and update in place. Preserve your port mapping and leave `setup: false` if enrolled.
 - Keep the `#stable` repository, saved settings and browser profile. Do not uninstall. In **Settings → Apps**, select **↻ Check for updates**. Open **Guition Remote Dashboard → Info → Update** if offered. Review the changelog, select **Update** again and wait for the source build. Verify **Current version** matches the update you selected. If enrolled, keep `setup` off and repeat both normal starts.
-- After both starts pass, power on the panel. Check that the dashboard stays visible, taps reach the right controls and the panel reconnects without triggering a held control. Use harmless controls for these checks.
-- Page changes can briefly show **Connecting…**. In the App log, `guition kiosk recovered` gives the recovery duration. `trigger` and `link` describe what the App noticed first: `page` for a page transition, `panel` for the panel connection or `private` for the internal renderer connection. They do not prove which side disconnected.
+- After both starts pass, you can power on a legacy panel without reflashing. For connected page changes on V3 hardware, build and flash the separately supplied V3 navigation firmware only after these checks. Match your host port. Do not flash it on the original panel. App 0.1.8 rejects the new connection request. The firmware does not fall back to v1.
+- On V3, open the menu and select another permitted page. Hold your finger through the switch, then lift it when the new page appears. Neither the hold nor the release should activate anything. Leave the screen untouched so the panel can detect idle, then make one fresh tap on a harmless control. Check that it acts exactly once.
+- In the App log, `guition kiosk recovered` gives the recovery duration. `trigger` and `link` describe what the App noticed first: `page` for a page transition, `panel` for the panel connection or `private` for the internal renderer connection. They do not prove which side disconnected.
 - If you see `reason=retirement-failed`, note `step` (the failed cleanup operation) and `pongs` (live confirmations on the old connection). On a failure line, `elapsed_ms` counts from the initial ready message, not the start of recovery.
 - The App requests backup exclusion for its browser profile. If login is revoked or a restore lacks the profile, enroll the same account again. Investigate unexpected certificate changes. After confirmed replacement, repeat enrollment and update the pin. Rebuild and reflash privately if the pin or password changes.
-- **Roll back:** stop the repository App, disable automatic start and remove its port mapping. Restore the previous configuration and restart only the previous App if applicable. If flashed, restore the matching known-good panel image and verify the previous dashboard and touch.
+- **Roll back the pair:** if you flashed the new V3 firmware, restore the previous panel image first while 0.1.9 still supports it. Turn the panel off. If reverting the App too, stop it and restore the previous version with its matching configuration and port mapping. If switching to a separate installation, disable automatic start and remove the outgoing App’s mapping first. Start only the previous App, repeat both normal starts, then power on the panel and verify the previous dashboard and touch.

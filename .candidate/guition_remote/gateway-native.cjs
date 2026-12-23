@@ -61,7 +61,7 @@ function validJpeg(jpeg, height) {
   return false;
 }
 
-function display(bytes, previous, leg, baselineComplete) {
+function display(bytes, previous, leg, baselineComplete, supervised) {
   if (bytes.length < 11 || bytes[1] !== 1 || bytes[6] !== 2) return null;
   const id = bytes.readUInt32LE(2);
   const count = bytes.readUInt16LE(7);
@@ -97,7 +97,7 @@ function display(bytes, previous, leg, baselineComplete) {
     pos += size;
   }
   // Grovety 1.2.5 can repaint just the top 768 rows with FULL still set.
-  const redraw = leg === 'D' && baselineComplete && mask === 0x7fff;
+  const redraw = leg === 'D' && baselineComplete && (supervised || mask === 0x7fff);
   if (pos !== bytes.length || (last && full && mask !== allTiles && !redraw) ||
       (!last && mask === allTiles)) return null;
   return { id, full, last, mask };
@@ -121,8 +121,9 @@ function productRoute(url) {
   } catch { return null; }
 }
 
-function nativeReader(leg, binding, emit, taps = undefined) {
+function nativeReader(leg, binding, emit, taps = undefined, onDeparture = undefined) {
   const product = binding?.profile === 'product-display-v1';
+  const supervised = product && leg === 'D' && typeof onDeparture === 'function';
   if ((leg !== 'B' && leg !== 'D') || binding?.origin !== origin ||
       (product ? typeof binding.path !== 'string' || productRoute(origin + binding.path) !== binding.path :
         binding.path !== path) || typeof emit !== 'function') throw { reason: 'bad_binding' };
@@ -147,6 +148,7 @@ function nativeReader(leg, binding, emit, taps = undefined) {
   let used = 0;
   let previous;
   let baselineComplete = false;
+  let retired = false;
   let seenInfo = false;
   let frozen = leg === 'D' && !product;
   let active = true;
@@ -180,7 +182,7 @@ function nativeReader(leg, binding, emit, taps = undefined) {
   function message(bytes) {
     if (!bytes.length) fail('bad_framing', 'empty');
     if (bytes[0] === 1) {
-      previous = display(bytes, previous, leg, baselineComplete);
+      previous = display(bytes, previous, leg, baselineComplete, supervised);
       if (!previous) fail('bad_display');
       if (leg === 'D') {
         if (!baselineComplete && previous.last && previous.full && previous.mask === allTiles)
@@ -209,6 +211,16 @@ function nativeReader(leg, binding, emit, taps = undefined) {
     }
     if (bytes[0] !== 6) fail('bad_metadata', kind);
     const match = body.equals(expected);
+    if (supervised && baselineComplete) {
+      if (match) return;
+      if (frozen && isUtf8(body) && productRoute(body.toString())) {
+        retired = true;
+        active = false;
+        bytes.fill(0);
+        onDeparture();
+        return;
+      }
+    }
     if (!frozen && match && !(product && baselineComplete)) return;
     const classification = match ? 'proof_path' : body.equals(root) ? 'origin_root' : 'other';
     reject({ leg, frozen, reason: 'rejected_url', class: classification }, kind);
@@ -249,6 +261,7 @@ function nativeReader(leg, binding, emit, taps = undefined) {
   }
 
   function push(bytes) {
+    if (retired) return 'retired';
     if (!active || closed || pushing || !Buffer.isBuffer(bytes)) fail();
     pushing = true;
     let pos = 0;
@@ -273,6 +286,7 @@ function nativeReader(leg, binding, emit, taps = undefined) {
       message(payload);
       payload.fill(0);
       fragments = used = 0;
+      if (retired) return 'retired';
     }
     pushing = false;
   }

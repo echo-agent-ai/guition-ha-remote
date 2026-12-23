@@ -101,6 +101,7 @@ function createProductController({ socket, binding, dashboard, original, authent
   let lastStage = 'waiting';
   let pending, password, queued, timer, until, responseWritten = false, unwatch;
   let retirement, finishRetirement, retiringPanel;
+  let cleanupSafe = true;
   function fault() {
     if (stopped || faulted) return;
     faulted = true;
@@ -109,6 +110,7 @@ function createProductController({ socket, binding, dashboard, original, authent
     controller.abort();
     password = undefined;
     queued = undefined;
+    buffer.fill(0);
     buffer = Buffer.alloc(0);
     socket.destroy();
     onLoss();
@@ -156,6 +158,7 @@ function createProductController({ socket, binding, dashboard, original, authent
       timer = setTimeout(fault, 30000);
       state = 'authenticating';
       lastStage = 'proof';
+      cleanupSafe = false;
       const proof = await authenticate({
         username: record.user, password: record.pass, signal: controller.signal
       });
@@ -173,8 +176,9 @@ function createProductController({ socket, binding, dashboard, original, authent
         if (await proof.witness(pageWitness) !== true) throw failure();
         await current();
       } finally {
-        proof.discard();
-        await pageWitness?.close();
+        try { proof.discard(); }
+        finally { await pageWitness?.close(); }
+        cleanupSafe = true;
       }
       guard();
       password = record.pass;
@@ -184,6 +188,7 @@ function createProductController({ socket, binding, dashboard, original, authent
       }) + '\n');
       responseWritten = true;
       await new Promise((resolve, reject) => {
+        guard();
         socket.write(response, error => error ? reject(failure()) : resolve());
       });
       guard();
@@ -210,12 +215,15 @@ function createProductController({ socket, binding, dashboard, original, authent
       if (state === 'retired' || !Buffer.isBuffer(chunk) || !chunk.length ||
           buffer.length + chunk.length > 4096)
         throw failure();
-      buffer = Buffer.concat([buffer, chunk]);
+      const previous = buffer;
+      buffer = Buffer.concat([previous, chunk]);
+      previous.fill(0);
       const at = buffer.indexOf(10);
       if (at < 0) return;
       if (at === 0 || at !== buffer.length - 1 || buffer.includes(13))
         throw failure();
       const text = decoder.decode(buffer.subarray(0, at));
+      buffer.fill(0);
       buffer = Buffer.alloc(0);
       const record = JSON.parse(text);
       let keys = 0;
@@ -244,6 +252,7 @@ function createProductController({ socket, binding, dashboard, original, authent
         }
       }).catch(fault).finally(() => { pending = undefined; });
     } catch { fault(); }
+    finally { if (Buffer.isBuffer(chunk)) chunk.fill(0); }
   }
   socket.on('data', input);
   socket.on('error', fault);
@@ -283,6 +292,7 @@ function createProductController({ socket, binding, dashboard, original, authent
       controller.abort();
       password = undefined;
       queued = undefined;
+      buffer.fill(0);
       buffer = Buffer.alloc(0);
       socket.off('data', input);
       socket.off('error', fault);
@@ -295,7 +305,7 @@ function createProductController({ socket, binding, dashboard, original, authent
         if (hadError) throw failure();
       } else {
         await pending;
-        if (refused) throw failure();
+        if (refused || (epoch && !cleanupSafe)) throw failure();
       }
     }
   });
