@@ -379,7 +379,7 @@ function trackOutlet() {
     if (typeof prefix !== 'string' || typeof path !== 'string' ||
         (prefix + path).replace(/\/$/, '') !== window.location.pathname.replace(/\/$/, '')) return;
     let hui, view = panel, content, index, config;
-    if (panel.localName === 'ha-panel-lovelace') {
+    if (panel.localName === 'ha-panel-lovelace' || panel.localName === 'ha-panel-home') {
       hui = one(panel, 'hui-root');
       view = one(hui, 'hui-view');
       if (!view) return;

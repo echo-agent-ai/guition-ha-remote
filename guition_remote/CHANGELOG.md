@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.10
+
+- Fixed a screen that could stay dark when navigating to or from Home Assistant’s Home dashboard, including through the sidebar or an area card.
+- Turn the panel off and update the App in place. Keep your port mapping, enrollment and 0.1.9 V3 navigation firmware. No reflash is needed.
+- Rolling back to App 0.1.9 also keeps that firmware. For an earlier App, restore its matching panel image first. See **Updates and rollback** in Documentation.
+
 ## 0.1.9
 
 - The App accepts late page changes and partial repaints after the first complete image. Legacy v1 firmware remains supported and may still show **Connecting…** on page changes.
