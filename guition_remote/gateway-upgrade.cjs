@@ -2,10 +2,12 @@
 
 const { createHash, timingSafeEqual, X509Certificate } = require('node:crypto');
 const { Duplex } = require('node:stream');
+const { isUtf8 } = require('node:buffer');
 
 const REQUEST = 4096;
 const RESPONSE = 16384;
 const MAX_READ = 32768;
+const NAVIGATION = 'Guition-Navigation: 1';
 const GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const failure = () => new Error('gateway upgrade rejected');
 
@@ -66,7 +68,7 @@ function fields(lines, strict) {
 }
 
 // W4 owns transport loss and any additional bytes after this one submission.
-function requestReader({ authority, panelId, username }) {
+function requestReader({ authority, panelId, username, navigation }) {
   const read = headerReader(REQUEST);
   let done = false;
   return {
@@ -81,10 +83,14 @@ function requestReader({ authority, panelId, username }) {
           .exec(header.lines.shift());
         check(target && decode(target[1]) === panelId && decode(target[2]) === username);
         const h = fields(header.lines, true);
+        const offered = h.delete('guition-navigation');
+        if (offered) check(navigation === true && header.lines.includes(NAVIGATION));
         const key = h.get('sec-websocket-key');
         check(h.size === 5 && h.get('host') === authority && h.get('upgrade') === 'websocket' &&
           h.get('connection') === 'Upgrade' && h.get('sec-websocket-version') === '13' && validKey(key));
-        return { key, id: panelId, username, password: decode(target[3]) };
+        const submission = { key, id: panelId, username, password: decode(target[3]) };
+        if (offered) submission.navigation = true;
+        return submission;
       } catch {
         done = true;
         throw failure();
@@ -110,7 +116,7 @@ function validateResponse(lines, key) {
   check(h.get('upgrade')?.toLowerCase() === 'websocket' && h.get('sec-websocket-accept') === accept(key));
   check(tokens?.includes('upgrade') && tokens.every(t => /^[!#$%&'*+.^_`|~0-9a-z-]+$/.test(t)));
   for (const name of ['sec-websocket-extensions', 'sec-websocket-protocol', 'guition-fence',
-    'content-length', 'transfer-encoding']) check(!h.has(name));
+    'guition-navigation', 'content-length', 'transfer-encoding']) check(!h.has(name));
 }
 
 function queued(stream) {
@@ -453,12 +459,86 @@ function interactiveIngress(stream, socket, hooks, fail, transportLost) {
   return { ping, clean: () => used === 0 };
 }
 
+// Negotiated ingress owns exactly one partial frame. Decode here, synchronously:
+// deferring a ws callback could reorder PAUSED and an earlier retiring CONTACT.
+function navigationIngress(stream, hooks, current, fail, transportLost) {
+  const frame = Buffer.alloc(8 + 5 + 1024);
+  let used = 0, size = 0, reading = false;
+
+  function dispatch() {
+    const offset = frame[1] === 0xfe ? 8 : 6;
+    const data = frame.subarray(offset, used);
+    for (let i = 0; i < data.length; i++) data[i] ^= frame[offset - 4 + i % 4];
+    if (frame[0] === 0x89) {
+      const at = hooks.now();
+      check(Number.isFinite(at));
+      report(hooks, 'ping-frame', at);
+      check(current() && live(stream) && hooks.canPing() === true);
+      hooks.ping(Buffer.from(data), at);
+      return;
+    }
+    check(data.readUInt32BE(1) !== 0);
+    switch (data[0]) {
+      case 0x90: case 0x92: case 0x93: check(data.length === 5); break;
+      case 0x91: check(data.length > 5 && isUtf8(data.subarray(5))); break;
+      case 0x94: check(data.length === 13); break;
+      default: throw failure();
+    }
+    // Only AUTH_REPLY is borrowed for this call and wiped on return. A queued
+    // contact must retain its own number and coordinates after the next frame.
+    const record = data[0] === 0x91 ? data : Buffer.from(data);
+    check(current() && live(stream) && hooks.record(record) === true);
+  }
+
+  function readable() {
+    let chunk;
+    try {
+      check(!reading && current());
+      const n = queued(stream);
+      if (!live(stream)) {
+        if (!used && !n) return transportLost();
+        return fail();
+      }
+      if (!n) return;
+      reading = true;
+      chunk = pull(stream, n);
+      for (const byte of chunk) {
+        if (!used) {
+          check(current() && live(stream));
+          check(byte === 0x82 || (byte === 0x89 && hooks.canPing() === true));
+        }
+        frame[used++] = byte;
+        if (used === 2) {
+          if (frame[0] === 0x89) check(byte === 0x94);
+          check(byte >= 0x85 && byte <= 0xfe);
+          if (byte !== 0xfe) size = 6 + (byte & 127);
+        } else if (used === 4 && frame[1] === 0xfe) {
+          size = 8 + frame.readUInt16BE(2);
+          check(size >= 8 + 126 && size <= frame.length);
+        }
+        if (used === size) {
+          dispatch();
+          frame.fill(0, 0, used);
+          used = size = 0;
+        }
+      }
+    } catch { fail(); }
+    finally {
+      chunk?.fill(0);
+      reading = false;
+    }
+  }
+  stream.on('readable', readable);
+  return { clean: () => !used, clear: () => frame.fill(0) };
+}
+
 function upgradePublic(ws, stream, key, F, hooks) {
   return openPublic(ws, stream, key, F, hooks, null);
 }
 
 function openPublic(ws, stream, key, F, hooks, taps) {
-  let peer, socket, pending;
+  const navigation = hooks.navigation === true;
+  let peer, socket, pending, operation, clearIngress;
   let stopped = false;
   let writing, sending;
   function current() {
@@ -469,6 +549,18 @@ function openPublic(ws, stream, key, F, hooks, taps) {
   // Duplex serializes _write, so only one such callback can be outstanding.
   function issueRaw(bytes, done) {
     if (!current() || !live(stream)) return done(failure());
+    // ws may submit a header and payload separately, both queued behind 101.
+    // Cancel both before the first byte, or finish the entire issued message.
+    if (operation && !operation.issued) {
+      try {
+        if (operation.cancelled || operation.guard() !== true) {
+          operation.cancelled = true;
+          return done();
+        }
+        check(current() && live(stream));
+        operation.issued = true;
+      } catch { return done(failure()); }
+    }
     let drained;
     writing = new Promise(resolve => { drained = resolve; });
     const finish = error => {
@@ -483,6 +575,7 @@ function openPublic(ws, stream, key, F, hooks, taps) {
   function abort() {
     if (stopped) return;
     stopped = true;
+    clearIngress?.();
     pending?.(false);
     socket?.destroy();
     stream.destroy();
@@ -507,7 +600,7 @@ function openPublic(ws, stream, key, F, hooks, taps) {
   }
   function transportLost(event) {
     if (stopped) return;
-    if (!ingressClean()) return fail(event, 'stream');
+    if (!ingressClean() || (navigation && (writing || operation?.issued))) return fail(event, 'stream');
     observeLoss(event, 'stream');
     abort();
     hooks.fail('transport-closed');
@@ -527,6 +620,10 @@ function openPublic(ws, stream, key, F, hooks, taps) {
       `Sec-WebSocket-Accept: ${accept(key)}`,
       `Guition-Fence: v1.${key}.${F.toString(16).padStart(8, '0')}`
     ];
+    if (navigation) {
+      check(typeof hooks.record === 'function');
+      headers.push(NAVIGATION);
+    }
     const expected = Buffer.from(headers.join('\r\n') + '\r\n\r\n');
     let upgraded = false;
     socket = new Duplex({
@@ -546,7 +643,7 @@ function openPublic(ws, stream, key, F, hooks, taps) {
     });
     socket.on('error', () => fail('error', 'socket'));
     socket.on('close', () => fail('close', 'socket'));
-    server.once('headers', lines => lines.push(headers[4]));
+    server.once('headers', lines => lines.push(...headers.slice(4)));
     const req = { method: 'GET', url: '/', headers: {
       upgrade: 'websocket', connection: 'Upgrade', 'sec-websocket-key': key, 'sec-websocket-version': '13'
     } };
@@ -554,6 +651,12 @@ function openPublic(ws, stream, key, F, hooks, taps) {
       peer = accepted;
       peer.on('error', () => fail('error', 'websocket'));
       peer.on('close', () => fail('close', 'websocket'));
+      if (navigation) {
+        const ingress = navigationIngress(stream, hooks, current, fail, transportLost);
+        ingressClean = ingress.clean;
+        clearIngress = ingress.clear;
+        return;
+      }
       const ingress = typeof hooks.contact === 'function' ?
         interactiveIngress(stream, socket, hooks, fail, transportLost) :
         publicIngress(stream, socket, hooks, fail, transportLost);
@@ -573,30 +676,47 @@ function openPublic(ws, stream, key, F, hooks, taps) {
     throw failure();
   }
 
-  function write(bytes, pong) {
+  function write(bytes, pong, guard = current) {
     if (!current()) return Promise.resolve(false);
     return new Promise(resolve => {
       try {
         check(!pending && live(stream) && Buffer.isBuffer(bytes) &&
           (pong ? bytes.length === 20 : bytes.length > 0 && bytes.length <= MAX_READ));
+        if (guard() !== true) return resolve(false);
+        if (navigation && !pong && bytes[0] !== 0x01) {
+          check(bytes[0] >= 0x80 && bytes[0] <= 0x83 &&
+            bytes.length === (bytes[0] === 0x82 ? 9 : 5) && bytes.readUInt32BE(1) !== 0);
+        }
+        // ws can queue a separate payload behind its frame header. Do not
+        // borrow mutable display storage across withdrawal of the child.
+        if (navigation) bytes = Buffer.from(bytes);
+        const work = { guard, issued: false, cancelled: false };
+        operation = work;
         pending = resolve;
         let completed;
         sending = new Promise(resolve => { completed = resolve; });
         const done = error => {
           completed();
           sending = undefined;
+          operation = undefined;
           // A queued EOF can revoke the connection after a successful write.
-          if (!error && current() && pending === resolve) {
+          if (!error && !work.cancelled && current() && pending === resolve) {
             if (pong) report(hooks, 'pong-written');
             else report(hooks, 'binary-written', bytes.length);
           }
           if (error) fail('error', 'write');
           else if (!current() || !live(stream)) fail();
           pending = null;
-          resolve(!stopped);
+          resolve(!stopped && !work.cancelled);
         };
         function issue(cb) {
           if (!current() || !live(stream)) return cb(failure());
+          try {
+            if (guard() !== true) {
+              work.cancelled = true;
+              return cb();
+            }
+          } catch { return cb(failure()); }
           if (pong) peer.pong(bytes, false, cb);
           else peer.send(bytes, { binary: true, compress: false, fin: true, mask: false }, cb);
         }
@@ -608,7 +728,8 @@ function openPublic(ws, stream, key, F, hooks, taps) {
       }
     });
   }
-  return { sendBinary: bytes => write(bytes, false), pong: bytes => write(bytes, true),
+  return { sendBinary: (bytes, guard) => write(bytes, false, guard),
+    pong: (bytes, guard) => write(bytes, true, guard),
     abort, drained: () => Promise.all([writing, sending]) };
 }
 

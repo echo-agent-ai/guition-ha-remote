@@ -15,8 +15,219 @@ const resumeAt = 128 * 1024;
 const startupQuietMs = 300;
 const updateGapMs = 20;
 
+function deferred() {
+  let resolve;
+  const promise = new Promise(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+// One negotiated wire owner. Only a single message from the baseline/update
+// pump, one challenge and one transition control can be waiting at a time.
+// Neither the input serializer nor a private proof owns the public writer.
+function navigationChannel({ session, clock, upgrade, ws, external, key, initial }) {
+  let child = initial, peer, lease, stopped = false, admitted = false;
+  let n = 1, phase = 'baseline', retiring, barrier, candidate, echoed, outstanding = false;
+  let tail = Promise.resolve();
+  const current = () => !stopped && session.current();
+  const owns = owner => current() && child === owner;
+  function close() {
+    if (stopped) return;
+    stopped = true;
+    barrier?.resolve(false);
+    lease?.stop();
+    peer?.abort();
+  }
+  function fail(reason = 'websocket-refused') {
+    if (stopped) return;
+    const recoverable = phase === 'live' && reason === 'transport-closed';
+    close();
+    session.loss(recoverable ? reason : reason === 'transport-closed' ? 'websocket-refused' : reason);
+  }
+  function write(bytes, guard, pong = false) {
+    const result = tail.then(async () => {
+      if (!current() || !guard()) return false;
+      return pong ? peer.pong(bytes, guard) : peer.sendBinary(bytes, guard);
+    });
+    tail = result.catch(() => fail());
+    return result;
+  }
+  function control(type, frame) {
+    const bytes = Buffer.alloc(frame === undefined ? 5 : 9);
+    bytes[0] = type;
+    bytes.writeUInt32BE(n, 1);
+    if (frame !== undefined) bytes.writeUInt32BE(frame, 5);
+    return bytes;
+  }
+  function pause() {
+    if (!current() || !admitted || !child || barrier || n === 0xffffffff) throw Error();
+    retiring = { child, phase, confirmed: child.confirmed() };
+    child = candidate = undefined;
+    phase = 'pausing';
+    n++;
+    barrier = deferred();
+    // Queued pixels and unissued Pongs are fenced by their original guard.
+    // A crossing Pong can only be reissued after this whole PAUSE.
+    void write(control(0x80), current).then(ok => {
+      if (!ok) return fail('pause');
+      phase = 'pause';
+    }, () => fail('pause'));
+    return barrier.promise;
+  }
+  async function refresh(next) {
+    if (!current() || phase !== 'paused' || child) throw Error();
+    child = next;
+    phase = 'requesting';
+    const ok = await write(control(0x81), () => owns(next) && next.active());
+    if (owns(next)) {
+      if (!ok) throw Error();
+      phase = 'auth';
+    } else if (ok && retiring?.child === next) retiring.phase = 'auth';
+  }
+  async function baseline(owner) {
+    const guard = () => owns(owner) && owner.live();
+    if (n !== 1 && !await write(control(0x82, owner.frame()), guard)) throw Error();
+    // Withdrawal clears the array. Only a completed original LAST permits
+    // the retiring panel to report COVERED before its PAUSED barrier.
+    const count = owner.baseline.length;
+    for (const [index, packet] of owner.baseline.entries()) {
+      if (!guard() || !await write(packet, guard)) throw Error();
+      if (!guard()) {
+        if (index + 1 === count && retiring?.child === owner) retiring.phase = 'drawn';
+        throw Error();
+      }
+    }
+    if (!count) throw Error();
+    owner.baseline.length = 0;
+    phase = 'drawn';
+  }
+  async function resume(owner) {
+    const guard = () => owns(owner) && owner.confirmed() && owner.live();
+    if (!guard() || !await owner.check() || !guard() ||
+        !await write(control(0x83), guard)) throw Error();
+    if (!guard()) {
+      if (retiring?.child === owner) retiring.phase = 'live';
+      throw Error();
+    }
+    phase = 'live';
+    admitted = true;
+    session.resumed();
+    owner.published();
+  }
+  function record(bytes) {
+    const type = bytes[0], number = bytes.readUInt32BE(1), body = bytes.subarray(5);
+    try {
+      if (!current()) return false;
+      if (retiring && number === n - 1) {
+        if (type === 0x94 && retiring.phase === 'live') return retiring.child.discard(body);
+        if ((type === 0x91 && retiring.phase === 'auth') ||
+            (type === 0x92 && retiring.phase === 'drawn') ||
+            (type === 0x93 && retiring.phase === 'covered' && retiring.confirmed)) {
+          retiring.phase = 'discarded';
+          return true;
+        }
+        return false;
+      }
+      if (number !== n) return false;
+      if (type === 0x90 && phase === 'pause') {
+        retiring = undefined;
+        phase = 'paused';
+        barrier.resolve(true);
+        barrier = undefined;
+        return true;
+      }
+      const owner = child;
+      if (!owner?.active()) return false;
+      if (type === 0x91 && phase === 'auth') {
+        phase = 'refresh';
+        owner.authenticate(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(body));
+        return true;
+      }
+      if (type === 0x92 && phase === 'drawn' && !outstanding && owner.live()) {
+        if (n === 1 && !lease.baselineWritten()) return false;
+        phase = 'covered';
+        return true;
+      }
+      if (type === 0x93 && phase === 'covered' && owner.live() && owner.confirmed()) {
+        phase = 'visible';
+        session.visible();
+        void resume(owner).catch(() => { if (owns(owner)) fail('visibility'); });
+        return true;
+      }
+      return type === 0x94 && phase === 'live' && owner.contact(body);
+    } finally {
+      if (type === 0x91) body.fill(0);
+    }
+  }
+  async function check(_seq, until) {
+    const owner = candidate;
+    if (!owner) return current();
+    const cancelled = deferred();
+    const interrupt = () => cancelled.resolve(false);
+    owner.signal.addEventListener('abort', interrupt, { once: true });
+    try {
+      const checked = await Promise.race([owner.check(), cancelled.promise]);
+      return current() && clock.now() < until &&
+        (owner !== child || (checked === true && owner.live()));
+    } catch { return current() && owner !== child; }
+    finally { owner.signal.removeEventListener('abort', interrupt); }
+  }
+  async function writePong(bytes, until) {
+    while (current() && clock.now() < until) {
+      const number = n, owner = candidate;
+      const guard = () => current() && number === n && clock.now() < until &&
+        (!candidate || candidate.live());
+      if (await write(bytes, guard, true)) {
+        echoed = owner;
+        return current() && clock.now() < until;
+      }
+      // Only a proved pre-issue cancellation by PAUSE can be retried.
+      if (number === n) return false;
+    }
+    return false;
+  }
+  function start() {
+    lease = challenge({
+      clock, admitUntil: clock.now() + 30000, check, writePong,
+      fail: () => fail('deadline-post-pong'),
+      onValidated: (_seq, at) => child?.observe('ping-valid', at),
+      onLease(_seq, cut) {
+        outstanding = false;
+        const owner = echoed;
+        echoed = candidate = undefined;
+        if (!owner) return;
+        if (!owns(owner) || !owner.live()) {
+          // A second checked echo issued before PAUSE can solicit VISIBLE.
+          // Record only discard permission, never a retired display credit.
+          if (retiring?.child !== owner) return fail();
+          if (owner.secondPending()) retiring.confirmed = true;
+          return;
+        }
+        owner.credit(cut);
+      }
+    });
+    peer = upgrade(ws, external, key, child.frame(), {
+      navigation: true, current, now: clock.now, record,
+      observe: (...args) => child?.observe(...args),
+      fail: reason => fail(reason === 'transport-closed' ? reason : 'websocket-refused'),
+      canPing: () => current() && lease.canPing(),
+      ping(payload, at) {
+        outstanding = true;
+        candidate = ['covered', 'visible', 'live'].includes(phase) ? child : undefined;
+        candidate?.renewing();
+        void lease.ping(payload, at).catch(() => fail());
+      }
+    });
+    return baseline(child);
+  }
+  return Object.freeze({ start, close, pause, refresh, baseline,
+    admitted: () => admitted, published: () => phase === 'live',
+    resumed: owner => child === owner && phase === 'live',
+    drained: () => peer?.drained(), update: (owner, bytes) =>
+      write(bytes, () => owns(owner) && phase === 'live' && owner.live() && owner.confirmed()) });
+}
+
 function createProductDisplay({ binding, profile = 'product-display-v1', sustained = false,
-  attempt, configured, original, dashboard, display, remoteHost, epoch, current,
+  attempt, configured, original, dashboard, display, remoteHost, epoch, current, session,
   checkScreen = checkProductScreen, checkContinuity = checkProductContinuity,
   nativeReader = checkedNativeReader, onLoss,
   retireExpectedReceiver, onAuthenticatedRequest,
@@ -28,6 +239,9 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
     }
   }, onPong = () => {} }) {
   const lan = remoteHost !== undefined;
+  const supervised = !!session && lan && sustained && profile === 'product-interactive-v1';
+  const channel = () => session?.channel;
+  let paint;
   if ((current !== undefined && typeof current !== 'function') ||
       ((epoch !== undefined || (lan && current !== undefined)) &&
        (typeof epoch?.route !== 'string' || !epoch.route || typeof current !== 'function')) ||
@@ -58,7 +272,8 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
   const codes = new Set(['deadline-pre-pong', 'deadline-post-pong',
     'dashboard-refused', 'identity-refused', 'screen-refused', 'screen-changed',
     'screen-mismatch', 'screen-backing', 'screen-format', 'transport-closed',
-    'native-parse', 'native-queue', 'input-refused', 'product-refused']);
+    'native-parse', 'native-queue', 'invalid-url', 'invalid-display',
+    'input-refused', 'product-refused']);
   let baselineBytes = 0;
   const baseline = [], updates = [];
   let paused = false;
@@ -122,7 +337,7 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
     catch { failedCheck ??= fallback; }
   }
   function live(identify = false, waiting = false) {
-    if (!active()) return false;
+    if (!active() || (paint && !paint())) return false;
     const link = attempt();
     if (link?.verified() !== true) {
       if (!waiting) privateFailure(link, 'identity-refused');
@@ -143,6 +358,7 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
     return true;
   }
   function inputCurrent() {
+    if (channel() && !channel().resumed(child)) return false;
     if (!live() || confirmations < 2) return false;
     if (clock.now() < confirmedUntil) return true;
     failedCheck ??= 'expired-credit';
@@ -156,6 +372,32 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
     cancel: () => original.touchCancel(),
     onLoss: () => fault('input-refused')
   }) : null;
+  const child = {
+    live, active, baseline, observe, frame: () => frame, signal: controller.signal,
+    contact: bytes => input.accept(bytes), discard: bytes => input.discard(bytes),
+    check: () => input.serialize(() => prepare(false)),
+    confirmed: () => confirmations >= 2 && clock.now() < confirmedUntil,
+    secondPending: () => confirmations === 1,
+    renewing() { renewalPending = true; },
+    credit(until) {
+      confirmedUntil = until;
+      renewalPending = false;
+      if (++confirmations === 2) nextUpdate = clock.now() + startupQuietMs;
+      phase = confirmations === 1 ? 'confirmed-1' : confirmations === 2 ? 'confirmed-2' : 'renewed';
+      onPong(confirmations);
+      serviceUpdates();
+    },
+    published() {
+      // Scrolling can replace visible cards on the same live epoch.
+      // The paint witness proves publication, not steady-state continuity.
+      paint = undefined;
+      serviceUpdates();
+    },
+    authenticate(password) {
+      pending = admit({ username: binding.login, password }, true)
+        .catch(() => fault(undefined, false, admissionFailure));
+    }
+  };
   function finishReceiver() {
     if (receiverClosed) return;
     receiverClosed = true;
@@ -194,6 +436,7 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
     lease?.stop();
     peer?.abort();
     external?.destroy();
+    channel()?.close();
     signalReady();
     settleTerminal?.(verifiedClose);
     // Keep the existing retirement decision independent of diagnostic detail.
@@ -264,6 +507,7 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
   }
   function eligible() {
     return active() && !terminalCheck && !expectedClose &&
+      (!channel() || channel().resumed(child)) &&
       confirmations >= 2 && !renewalPending && updates.length > 0;
   }
   function leaseTime() {
@@ -284,7 +528,7 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
     lastWrite = undefined;
     let submission;
     issuing = true;
-    try { submission = peer.sendBinary(packet); }
+    try { submission = channel() ? channel().update(child, packet) : peer.sendBinary(packet); }
     catch (error) { failedCheck ??= 'update-submission'; throw error; }
     finally { issuing = false; }
     let success;
@@ -382,18 +626,21 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
         phase = 'native-limit';
         throw Error('product display rejected');
       }
+      if (supervised && packet.full && packet.bytes.length >= 11)
+        packet.bytes.writeUInt16LE(packet.last ? 1 : 0, 9);
       updates.push(packet.bytes);
       updateBytes += packet.bytes.length;
       peak = Math.max(peak, updateBytes);
     }
-  });
+  }, undefined, supervised ? () => dashboard.depart(epoch) : undefined);
   function onNative(bytes) {
+    if (supervised && stopped) return;
     if (stopped || faulted) throw Error('product display rejected');
     if (terminalCheck || receiverClosed) return;
     if (!active()) throw Error('product display rejected');
     if (!full) phase = 'native-stream';
     try {
-      parser.push(bytes);
+      if (parser.push(bytes) === 'retired' || stopped) return;
       if (full && !frozen) {
         parser.freeze();
         frozen = true;
@@ -406,8 +653,10 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
         if (confirmations) void pumpLocal();
       }
     }
-    catch {
-      const code = phase === 'native-limit' ? 'native-queue' : 'native-parse';
+    catch (error) {
+      const code = phase === 'native-limit' ? 'native-queue' :
+        supervised && error?.reason === 'rejected_url' ? 'invalid-url' :
+        supervised && error?.reason === 'bad_display' ? 'invalid-display' : 'native-parse';
       if (phase !== 'native-limit') phase = 'native-parse';
       fault(code);
       throw Error('product display rejected');
@@ -434,6 +683,7 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
       const screen = fullScreen ? checkScreen : checkContinuity;
       await requireCheck('screen-refused', () => screen({
         original, dashboard, display, binding, backing, epoch, current: active,
+        ...(fullScreen && paint ? { paint } : {}),
         onBacking: value => { if (active() && !backing) backing = value; },
         onFailure: code => { if (codes.has(code)) prepareFailure ??= code; }
       }));
@@ -460,7 +710,7 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
     external = socket;
     if (lan) phase = 'receiver-request';
     const reader = requestReader({ authority: lan ? remoteHost + ':3000' : '127.0.0.1:3000',
-      panelId: binding.panel_id, username: binding.login });
+      panelId: binding.panel_id, username: binding.login, navigation: supervised });
     socket.on('error', receiverError);
     socket.on('end', receiverEnd);
     socket.on('close', receiverClose);
@@ -469,8 +719,14 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
       try {
         if (!active() || socket.readableLength > 4096 ||
             socket.readableLength === 0) return;
-        const submission = reader.push(socket.read(socket.readableLength));
+        const request = socket.read(socket.readableLength);
+        let submission;
+        try { submission = reader.push(request); } finally { request.fill(0); }
         if (!submission) return;
+        if (submission.navigation === true) {
+          if (!supervised) throw Error();
+          session.negotiated = true;
+        }
         phase = 'receiver-request';
         socket.removeListener('readable', readRequest);
         pending = admit(submission).catch(() => fault(undefined, false, admissionFailure));
@@ -478,7 +734,32 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
     }
     socket.on('readable', readRequest);
   }
-  async function admit(submission) {
+  async function admit(submission, refresh = false) {
+    try { await authorize(submission, refresh); }
+    finally { submission.password = undefined; }
+    admissionFailure = undefined;
+    await awaitReady();
+    if (!active()) throw Error();
+    phase = 'receiver-screen';
+    await prepare();
+    if (!live()) throw Error();
+    if (refresh) return channel().baseline(child);
+    admissionFailure = 'upgrade-refused';
+    if (external.readableLength !== 0 || external.readableFlowing === true) throw Error();
+    clearTimeout(timer);
+    if (submission.navigation === true) {
+      phase = 'public-101';
+      session.channel = navigationChannel({ session, clock, upgrade, ws, external,
+        key: submission.key, initial: child });
+      const started = channel().start();
+      detach();
+      await started;
+      phase = 'baseline-written';
+      return;
+    }
+    await admitLegacy(submission.key);
+  }
+  async function authorize(submission, refresh) {
     let proof, witness;
     try {
       phase = 'receiver-proof';
@@ -513,21 +794,25 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
     }
     if (!active()) throw Error();
     if (onAuthenticatedRequest) {
+      if (refresh) {
+        phase = 'private-refresh';
+        paint = await dashboard.paint(epoch);
+        if (!active() || paint() !== true) throw Error();
+      }
       if (lan) phase = 'private-open';
       admissionFailure = 'private-open-refused';
-      await onAuthenticatedRequest(submission.password);
+      await onAuthenticatedRequest(submission.password, paint);
       if (!active()) throw Error();
       if (lan && phase === 'private-open') phase = 'await-frame';
     }
+  }
+  function detach() {
     admissionFailure = undefined;
-    await awaitReady();
-    if (!active()) throw Error();
-    phase = 'receiver-screen';
-    await prepare();
-    if (!live()) throw Error();
-    admissionFailure = 'upgrade-refused';
-    if (external.readableLength !== 0 || external.readableFlowing === true) throw Error();
-    clearTimeout(timer);
+    external.off('error', receiverError);
+    external.off('end', receiverEnd);
+    external.off('close', receiverClose);
+  }
+  async function admitLegacy(key) {
     const firstLease = { phase: 'pending', credited: false };
     const deadline = clock.now() + 30000;
     phase = 'public-101';
@@ -593,7 +878,7 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
         } else void pumpLocal();
       }
     });
-    peer = upgrade(ws, external, submission.key, frame, {
+    peer = upgrade(ws, external, key, frame, {
       current: () => active() && !terminalCheck,
       now: clock.now, fail: publicLoss, firstLease, observe,
       canPing: () => !terminalCheck && !stopped && !faulted && lease.canPing() && live(),
@@ -609,10 +894,7 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
     });
     // The upgrade now owns terminal classification, including partial ingress.
     // An earlier raw listener would preempt its protocol refusal on the same EOF.
-    admissionFailure = undefined;
-    external.off('error', receiverError);
-    external.off('end', receiverEnd);
-    external.off('close', receiverClose);
+    detach();
     phase = 'public-admitted';
     for (const packet of baseline) {
       if (!live() || await peer.sendBinary(packet) !== true) throw Error();
@@ -622,7 +904,7 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
     phase = 'baseline-written';
     if (!lan) attempt().pause();
   }
-  function withdraw() {
+  function withdrawDisplay() {
     if (stopped) return;
     stopped = true;
     settleTerminal?.(false);
@@ -630,24 +912,29 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
     input?.withdraw();
     controller.abort();
     clearTimeout(timer);
-    lease?.stop();
-    peer?.abort();
-    external?.destroy();
     signalReady();
     baseline.length = 0;
     updates.length = 0;
     updateBytes = 0;
   }
-  async function join() {
+  function withdraw() {
+    withdrawDisplay();
+    channel()?.close();
+    lease?.stop();
+    peer?.abort();
+    external?.destroy();
+  }
+  async function join(displayOnly) {
     let timeout, step = 'display-terminal';
     try {
       const verified = !terminalCheck || await terminalCheck;
       if (!verified) closeFailure ??= step;
       step = 'withdraw';
-      withdraw();
+      if (displayOnly) withdrawDisplay();
+      else withdraw();
       step = 'display-writes';
       const writes = Promise.race([
-        Promise.resolve(peer?.drained?.()).then(() => true),
+        Promise.resolve(channel() ? channel().drained() : peer?.drained?.()).then(() => true),
         new Promise(resolve => { timeout = setTimeout(() => resolve(false), 750); })
       ]).then(written => {
         if (!written) closeFailure ??= 'display-writes';
@@ -682,6 +969,8 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
     expectedClose = true;
   }
   return Object.freeze({ onNative, onConfigured: signalReady, accept, prepare, withdraw, close, observations,
+    withdrawDisplay, joinDisplay: () => closing ??= join(true),
+    refresh: () => channel().refresh(child),
     closeFailure: () => closeFailure,
     allowReceiverClose, receiverStopped: () => receiverRetired,
     frame: () => frame, phase: () => phase, stage: () => firstFailure ?? phase, baseline: () => baseline.slice(),

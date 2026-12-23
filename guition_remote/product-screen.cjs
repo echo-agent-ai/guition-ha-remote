@@ -83,7 +83,7 @@ function sameBacking(a, b) {
 }
 
 async function checkProductScreen({ original, dashboard, display, backing, onBacking, onFailure,
-  epoch, current = () => true }) {
+  epoch, paint, current = () => true }) {
   let fd, reason, operation = 'screen-refused';
   function predicate(ok, code) {
     if (!ok) reason ??= code;
@@ -96,6 +96,7 @@ async function checkProductScreen({ original, dashboard, display, backing, onBac
       predicate(original.page === page && display.framebuffer === framebuffer, 'identity-refused');
       predicate(current() === true && (epoch ? dashboard.current(epoch) : dashboard.ready()) === true,
         'dashboard-refused');
+      if (paint !== undefined) predicate(paint() === true, 'dashboard-refused');
       predicate(display.loss() === false, 'screen-refused');
     };
     async function verify() {
@@ -104,6 +105,10 @@ async function checkProductScreen({ original, dashboard, display, backing, onBac
       live();
       predicate(await dashboard.check(epoch) === true, 'dashboard-refused');
       live();
+      if (paint !== undefined) {
+        predicate(await paint.verify() === true, 'dashboard-refused');
+        live();
+      }
     }
 
     live();

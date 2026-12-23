@@ -8,6 +8,20 @@ function createProductInput({ current, check, dispatch, cancel, onLoss }) {
   let lost = false, logicalHeld = false, mayHold = false, cancelled = false;
   let x = 0, y = 0, queued = 0, tail = Promise.resolve(), closing, closeFailure;
   const active = () => !lost && current() === true;
+  // Keep the reverse wire order until PAUSED, without retaining dispatch
+  // permission. The panel may have already issued part of one more edge.
+  function gesture(bytes) {
+    if (!Buffer.isBuffer(bytes) || bytes.length !== 8 || bytes[0] !== 2 ||
+        bytes[1] !== 1 || bytes[3] !== 1 || ![1, 2, 3].includes(bytes[2])) return false;
+    const kind = bytes[2], nextX = bytes.readUInt16LE(4), nextY = bytes.readUInt16LE(6);
+    if (nextX >= 1280 || nextY >= 800 ||
+        (kind === 1 ? logicalHeld : !logicalHeld) ||
+        (kind === 3 && (nextX !== x || nextY !== y)) ||
+        (kind === 2 && nextX === x && nextY === y)) return false;
+    logicalHeld = kind !== 3;
+    x = nextX; y = nextY;
+    return true;
+  }
   function withdraw(notify = false) {
     if (lost) return;
     lost = true;
@@ -29,16 +43,8 @@ function createProductInput({ current, check, dispatch, cancel, onLoss }) {
   function accept(bytes) {
     if (lost) return false;
     try {
-      if (!Buffer.isBuffer(bytes) || bytes.length !== 8 || bytes[0] !== 2 ||
-          bytes[1] !== 1 || bytes[3] !== 1 || ![1, 2, 3].includes(bytes[2]) ||
-          queued >= 32 || current() !== true) throw Error();
-      const kind = bytes[2], nextX = bytes.readUInt16LE(4), nextY = bytes.readUInt16LE(6);
-      if (nextX >= 1280 || nextY >= 800 ||
-          (kind === 1 ? logicalHeld : !logicalHeld) ||
-          (kind === 3 && (nextX !== x || nextY !== y)) ||
-          (kind === 2 && nextX === x && nextY === y)) throw Error();
-      logicalHeld = kind !== 3;
-      x = nextX; y = nextY;
+      if (queued >= 32 || current() !== true || !gesture(bytes)) throw Error();
+      const kind = bytes[2], nextX = x, nextY = y;
       queued++;
       void serial(async () => {
         if (await check() !== true || !active()) throw Error();
@@ -83,7 +89,7 @@ function createProductInput({ current, check, dispatch, cancel, onLoss }) {
     })();
     return closing;
   }
-  return Object.freeze({ accept, serialize, idle: () => tail,
+  return Object.freeze({ accept, discard: bytes => lost && gesture(bytes), serialize, idle: () => tail,
     quiet: () => !logicalHeld && queued === 0, withdraw, close, closeFailure: () => closeFailure });
 }
 

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.9
+
+- The App accepts late page changes and partial repaints after the first complete image. Legacy v1 firmware remains supported and may still show **Connecting…** on page changes.
+- With matching V3 navigation firmware, the panel stays connected to the same signed-in browser. The screen goes dark while the new page loads. Lift your finger and tap again once the page appears.
+- Turn the panel off and update the App in place **before** building and flashing the new V3 firmware. Keep the previous pair for rollback. See **Updates and rollback** in Documentation.
+
 ## 0.1.8
 
 - When a page changes or a connection closes during a tap, the App no longer cancels a release the browser has already acknowledged. Interrupted or uncertain touches still receive a cancellation.

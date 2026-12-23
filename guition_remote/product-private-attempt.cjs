@@ -34,7 +34,8 @@ function parsePrivateUpgrade(bytes, key) {
 
 // Bound to one provisioned identity before a socket exists. Only bytes read
 // from its own pinned TLS socket can mark the attempt accepted by stock.
-function beginProductAttempt({ binding, pin, connect = tls.connect, onNative, onLoss }) {
+function beginProductAttempt({ binding, pin, connect = tls.connect, onNative, onLoss,
+  current = () => true }) {
   validateProductBinding(binding);
   if (typeof pin !== 'string' || !/^[0-9a-f]{64}$/.test(pin) ||
       typeof connect !== 'function' || typeof onNative !== 'function' ||
@@ -89,14 +90,13 @@ function beginProductAttempt({ binding, pin, connect = tls.connect, onNative, on
       throw Error('product attempt rejected');
     started = true;
     const key = randomBytes(16).toString('base64');
-    const query = new URLSearchParams({ screen: '1', id: binding.panel_id,
-      w: '1280', h: '800', u: binding.login, p: password });
     let header = Buffer.alloc(0), secured = false, timer;
     return new Promise((resolve, reject) => {
       let completed = false;
       function finish(error) {
         if (completed) return;
         completed = true;
+        password = undefined;
         clearTimeout(timer);
         cancel = undefined;
         if (error) reject(error);
@@ -112,7 +112,7 @@ function beginProductAttempt({ binding, pin, connect = tls.connect, onNative, on
         socket.on('end', () => fail(secured ? 'product-upgrade-eof' : 'product-tls-eof'));
         socket.on('close', () => fail(accepted ? 'product-upgrade-closed' :
           secured ? 'product-upgrade-eof' : 'product-tls-eof'));
-        socket.on('secureConnect', () => {
+        socket.once('secureConnect', () => {
           if (!active()) return;
           try {
             const raw = socket.getPeerCertificate()?.raw;
@@ -122,11 +122,22 @@ function beginProductAttempt({ binding, pin, connect = tls.connect, onNative, on
             secured = true;
             clearTimeout(timer);
             timer = setTimeout(() => fail('product-upgrade-timeout'), 30000);
-            socket.write(`GET /?${query} HTTP/1.1\r\nHost: 127.0.0.1:13001\r\n` +
+            const query = new URLSearchParams({ screen: '1', id: binding.panel_id,
+              w: '1280', h: '800', u: binding.login, p: password });
+            password = undefined;
+            const request = Buffer.from(`GET /?${query} HTTP/1.1\r\nHost: 127.0.0.1:13001\r\n` +
               'Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n' +
-              `Sec-WebSocket-Key: ${key}\r\n\r\n`, error => {
-              if (error) fail('product-upgrade-write');
-            });
+              `Sec-WebSocket-Key: ${key}\r\n\r\n`);
+            try {
+              if (!current() || !active()) throw Error();
+              socket.write(request, error => {
+                request.fill(0);
+                if (error) fail('product-upgrade-write');
+              });
+            } catch {
+              request.fill(0);
+              fail('product-upgrade-write');
+            }
           } catch { fail('product-tls-pin'); }
         });
         socket.on('data', chunk => {

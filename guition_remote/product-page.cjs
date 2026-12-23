@@ -1,6 +1,6 @@
 'use strict';
 
-const { install, evaluations, validateResult } = require('./ha-page.cjs');
+const { install, evaluations, validateResult, trackOutlet } = require('./ha-page.cjs');
 const { productRoute } = require('./gateway-native.cjs');
 const { performance } = require('node:perf_hooks');
 
@@ -31,6 +31,7 @@ function createProductPage({ original, binding, origin, startPath,
   let started = false, admitted = false, closed = false, lost = false, loading = false;
   let scan, seekUntil, session, context, mainId, setup, checking, closing, cleanupFailed;
   let epoch = null, candidate, generation = 0, cleanup = Promise.resolve();
+  let pendingDeparture, outlet, newDocument = true;
   const listeners = new Set();
   const active = () => !closed && !lost;
 
@@ -43,6 +44,7 @@ function createProductPage({ original, binding, origin, startPath,
       const handle = await old.handle;
       try {
         // A committed reload destroys the old execution context and its hooks.
+        if (old.outlet) await old.outlet.evaluate(g => g.stop());
         await handle.evaluate(evaluations.close);
       } catch (error) {
         if (!/Execution context was destroyed|Cannot find context|JSHandle is disposed/.test(error.message))
@@ -71,6 +73,7 @@ function createProductPage({ original, binding, origin, startPath,
     if (!admitted && (!started || performance.now() >= seekUntil)) return;
     scan = setTimeout(() => {
       if (!admitted && page.url() !== startUrl) return schedule();
+      if (pendingDeparture === page.url()) return schedule();
       check().catch(() => {});
     }, 50);
   }
@@ -90,6 +93,11 @@ function createProductPage({ original, binding, origin, startPath,
     }
     return true;
   }
+  function depart(token) {
+    if (!navigation || !active() || !token || token !== epoch) return;
+    pendingDeparture = token.url;
+    suspend('navigation');
+  }
   function navigated(frame) {
     if (!navigation) {
       if (epoch || checking) fault();
@@ -100,6 +108,10 @@ function createProductPage({ original, binding, origin, startPath,
     else if (!candidate) schedule();
   }
   function loaded() {
+    if (loading) {
+      pendingDeparture = undefined;
+      newDocument = true;
+    }
     loading = false;
     schedule();
   }
@@ -217,6 +229,21 @@ function createProductPage({ original, binding, origin, startPath,
     await noLogin(version);
     guard();
     if (!token) {
+      if (navigation) {
+        await cleanup;
+        guard();
+        if (newDocument) {
+          await outlet?.dispose();
+          guard();
+          outlet = await page.evaluateHandle(trackOutlet);
+          guard();
+        }
+        candidate.outlet = outlet;
+        await outlet.evaluate((g, args) => g.arm(args), { url, version, fresh: newDocument });
+        guard();
+        newDocument = false;
+        pendingDeparture = undefined;
+      }
       admitted = true;
       epoch = Object.freeze({ url, route });
       onReady(epoch);
@@ -224,7 +251,8 @@ function createProductPage({ original, binding, origin, startPath,
     return true;
   }
   async function check(token = epoch) {
-    if (!active() || checking || loading || (token ? !current(token) : !!epoch)) throw rejected();
+    if (!active() || checking || loading || pendingDeparture === page.url() ||
+        (token ? !current(token) : !!epoch)) throw rejected();
     clearTimeout(scan);
     const version = generation;
     try {
@@ -236,6 +264,30 @@ function createProductPage({ original, binding, origin, startPath,
     } finally {
       checking = undefined;
       schedule();
+    }
+  }
+  async function paint(token) {
+    if (!navigation || !current(token)) throw rejected();
+    const handle = outlet, version = generation;
+    let intact = true;
+    const witness = () => intact && current(token);
+    witness.verify = async () => {
+      if (!witness()) return false;
+      const selected = await handle.evaluate((g, v) => g.verify(v), version);
+      if (selected !== true) intact = false;
+      return witness();
+    };
+    try {
+      if (await handle.evaluate((g, v) => g.paint(v), version) !== true || !witness()) throw rejected();
+      const revoke = () => { intact = false; };
+      handle.evaluate((g, v) => g.monitor(v), version).then(revoke, revoke);
+      await check(token);
+      if (!await witness.verify()) throw rejected();
+      await page.screenshot({ type: 'png', fullPage: false, scale: 'device', timeout: 5000 });
+      if (!await witness.verify()) throw rejected();
+      return witness;
+    } catch {
+      throw rejected();
     }
   }
   async function read(token, probe) {
@@ -271,9 +323,10 @@ function createProductPage({ original, binding, origin, startPath,
     }
     await cleanup;
     if (navigation) await checking?.catch(() => {});
+    await outlet?.dispose();
     if (cleanupFailed) throw rejected();
   }
-  return Object.freeze({ check, start, current, read, watch,
+  return Object.freeze({ check, start, current, read, watch, depart, paint,
     epoch: () => current(epoch) ? epoch : null, ready: () => current(epoch),
     close: () => closing ??= dispose() });
 }
