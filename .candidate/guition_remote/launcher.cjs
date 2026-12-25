@@ -19,6 +19,7 @@ const { createProductDisplay } = require('./product-display.cjs');
 const { beginProductAttempt } = require('./product-private-attempt.cjs');
 const { createHaProof } = require('./ha-proof.cjs');
 const { createHaTransport } = require('./ha-transport.cjs');
+const screen = require('./product-screen.cjs');
 
 const gatewayReady = '/tmp/crow-screens/gateway.ready';
 // Only the no-argument supervised entrypoint selects a LAN receiver.
@@ -78,7 +79,14 @@ function forwardSignals(child, source = process) {
   }
 }
 
-async function startOwnedBridge({ display, onLoss,
+// Resolves undefined when the time is up. The work itself goes on.
+async function within(work, ms) {
+  let timer;
+  const late = new Promise(resolve => { timer = setTimeout(resolve, ms); });
+  try { return await Promise.race([work, late]); } finally { clearTimeout(timer); }
+}
+
+async function startOwnedBridge({ display, onLoss, signal,
   executable = '/app/bridge',
   socket = '/tmp/crow-screens/1/bridge.sock',
   tlsCert = '/data/tls/cert.pem', tlsKey = '/data/tls/key.pem',
@@ -120,22 +128,24 @@ async function startOwnedBridge({ display, onLoss,
       stopping = true;
       if (child.exitCode === null && child.signalCode === null) {
         child.kill('SIGTERM');
-        await Promise.race([settled, new Promise(resolve => setTimeout(resolve, 1200))]);
+        await within(settled, 1200);
         if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
       }
-      await settled;
+      if (!await within(settled.then(() => true), 1000)) throw Error('bridge shutdown rejected');
     })();
     return closing;
   }
   try {
-    for (let i = 0; i < 100 && !lost && child.exitCode === null; i++) {
+    for (let i = 0; i < 100 && !lost && !signal?.aborted && child.exitCode === null; i++) {
       if (ready() && !lost && child.exitCode === null) return Object.freeze({ close });
       await new Promise(resolve => setTimeout(resolve, 100));
     }
     throw Error('bridge startup rejected');
   } catch {
-    await close();
-    throw Error('bridge startup rejected');
+    const cancelled = signal?.aborted && !lost;
+    try { await close(); }
+    catch { throw Error('bridge startup rejected:cleanup'); }
+    throw Error('bridge startup rejected' + (cancelled ? ':cancelled' : ''));
   }
 }
 
@@ -167,8 +177,120 @@ async function startOwnedPrivateGateway({
   }
 }
 
+const backoff = tries => Math.min(30, 2 ** tries) * 1000;
+
+// Only an explicit wrong password from Home Assistant counts here. The delay
+// belongs to a source address, so one bad device cannot lock out the panel.
+function createLoginDelays(now = () => performance.now()) {
+  const known = new Map();
+  let shared;
+  const quiet = entry => now() - entry.last >= 5 * 60 * 1000;
+  function find(address) {
+    for (const [key, entry] of known) if (quiet(entry)) known.delete(key);
+    if (shared && quiet(shared)) shared = undefined;
+    return known.get(address) ?? shared;
+  }
+  return Object.freeze({
+    delayed: address => now() < (find(address)?.until ?? -Infinity),
+    accepted: address => { known.delete(address); },
+    refused(address) {
+      find(address);
+      let entry = known.get(address);
+      if (!entry) {
+        entry = { refusals: 0 };
+        if (known.size < 16) known.set(address, entry);
+        else entry = shared ??= entry;
+      }
+      entry.last = now();
+      entry.until = entry.last + backoff(entry.refusals++);
+    }
+  });
+}
+
+// Tokens that Home Assistant issued but could not take back yet. Only the
+// proof's own function is kept here, never the token.
+function createRevocations({ onDone, onRefused }) {
+  const held = new Set();
+  let timer, tries = 0, running, stopping = false, failed = false;
+  const last = new Set();
+  async function revoke(work, ms) {
+    let result;
+    try { result = await work(ms); } catch { /* Same as no connection. */ }
+    if (result === 'revoked' || result === 'refused') held.delete(work);
+    if (result === 'refused') failed = true;
+    return result;
+  }
+  function schedule() {
+    if (stopping || running || timer || !held.size) return;
+    timer = setTimeout(run, backoff(tries++));
+  }
+  function run() {
+    clearTimeout(timer);
+    timer = undefined;
+    if (stopping || running || !held.size) return;
+    running = (async () => {
+      let refused = false;
+      for (const work of [...held]) if (await revoke(work, 5000) === 'refused') refused = true;
+      running = undefined;
+      if (stopping) return;
+      if (refused) return onRefused();
+      if (held.size) return schedule();
+      tries = 0;
+      onDone();
+    })();
+  }
+  function finish(work) {
+    const attempt = Promise.resolve(running).then(() => {
+      if (held.has(work)) return revoke(work, 4000);
+    }).finally(() => last.delete(attempt));
+    last.add(attempt);
+  }
+  return Object.freeze({
+    pending: () => held.size > 0, retry: run,
+    add(work, final = false) {
+      held.add(work);
+      if (!stopping) schedule();
+      else if (!final) finish(work);
+    },
+    stop() {
+      if (stopping) return;
+      stopping = true;
+      clearTimeout(timer);
+      for (const work of held) finish(work);
+    },
+    async settled() {
+      while (last.size) await Promise.all(last);
+      return !held.size && !failed;
+    }
+  });
+}
+
+// Both logins of a connection use this. The deadline only ends the attempt:
+// the proof itself still revokes a token that was already requested.
+function authenticator(prove, { stopping, onLogin } = {}) {
+  return async ({ username, password, signal, report }) => {
+    const now = performance.now(), either = new AbortController();
+    const abort = () => either.abort();
+    const sources = [signal, stopping].filter(Boolean);
+    for (const source of sources) {
+      if (source.aborted) abort();
+      else source.addEventListener('abort', abort, { once: true });
+    }
+    try {
+      return await prove({ username, password, signal: either.signal, deadline: now + 20000,
+        cleanupDeadline: now + 24000, ...(stopping && { stopping }),
+        report(result) {
+          report?.(result);
+          onLogin?.(result);
+        } });
+    } finally {
+      for (const source of sources) source.removeEventListener('abort', abort);
+    }
+  };
+}
+
 async function startOwnedProductController({ socket, binding, dashboard, original,
-  epoch, current, currentBinding, attempt, onLoss, onConfigured }) {
+  epoch, current, currentBinding, attempt, onLoss, onConfigured, login }) {
   const origin = 'http://homeassistant:8123';
   const WebSocket = createRequire('/app/browser_ctl.js')('ws');
   const transport = createHaTransport({ origin, WebSocket });
@@ -187,11 +309,7 @@ async function startOwnedProductController({ socket, binding, dashboard, origina
     }
     return createProductController({ socket: stream, binding, dashboard, original, attempt,
       epoch, current, currentBinding, onLoss, onConfigured,
-      authenticate: ({ username, password, signal }) => {
-        const now = performance.now();
-        return prove({ username, password, signal, deadline: now + 20000,
-          cleanupDeadline: now + 24000 });
-      } });
+      authenticate: authenticator(prove, login) });
   } catch {
     stream.destroy();
     throw Error('product controller rejected');
@@ -200,7 +318,7 @@ async function startOwnedProductController({ socket, binding, dashboard, origina
 
 function makeOwnedProductDisplay({ binding, original, dashboard, display, attempt,
   epoch, current, session, configured, onLoss, onPong, retireExpectedReceiver, onAuthenticatedRequest,
-  profile, sustained, remoteHost }) {
+  profile, sustained, remoteHost, onRefused, backing, onBacking, accepted, login }) {
   const origin = 'http://homeassistant:8123';
   const WebSocket = createRequire('/app/browser_ctl.js')('ws');
   const transport = createHaTransport({ origin, WebSocket });
@@ -209,38 +327,47 @@ function makeOwnedProductDisplay({ binding, original, dashboard, display, attemp
   return createProductDisplay({
     binding, profile, sustained, remoteHost, original, dashboard, display, attempt, configured, onLoss, onPong,
     epoch, current, session, retireExpectedReceiver, onAuthenticatedRequest,
-    ws: WebSocket,
+    onRefused, backing, onBacking, accepted, ws: WebSocket,
     createWitness: () => witnessAdapter(original, dashboard, binding, epoch),
-    authenticate: ({ username, password, signal }) => {
-      const now = performance.now();
-      return prove({ username, password, signal, deadline: now + 20000,
-        cleanupDeadline: now + 24000 });
-    }
+    authenticate: authenticator(prove, login)
   });
 }
 
 async function startOwnedReceiver({ owner, [panelHost]: remoteHost, cert = '/data/tls/cert.pem',
-  key = '/data/tls/key.pem', createServer = tls.createServer, onLoss }) {
+  key = '/data/tls/key.pem', createServer = tls.createServer, onLoss,
+  admit = () => true, onAccept = () => {} }) {
   if (typeof owner?.accept !== 'function' || typeof onLoss !== 'function')
     throw Error('product receiver rejected');
   const lan = remoteHost !== undefined;
   const listen = lan ? '0.0.0.0' : '127.0.0.1';
   let server;
   const sockets = new Set();
-  let stopping = false;
+  let stopping = false, handshake;
   const loss = () => { if (!stopping) onLoss(); };
   try {
     server = createServer({ cert: fs.readFileSync(cert), key: fs.readFileSync(key),
       requestCert: false, rejectUnauthorized: false }, socket => {
       sockets.add(socket);
       socket.once('close', () => sockets.delete(socket));
-      try { owner.accept(socket); }
-      catch { socket.destroy(); }
+      const began = handshake?.began ?? performance.now();
+      clearTimeout(handshake?.timer);
+      try {
+        owner.accept(socket);
+        onAccept(socket.remoteAddress, began);
+      } catch { socket.destroy(); }
     });
     server.on('connection', socket => {
-      if (lan && !privateIPv4(socket.remoteAddress)) return socket.destroy();
+      if (lan && (!privateIPv4(socket.remoteAddress) || admit(socket.remoteAddress) !== true))
+        return socket.destroy();
       sockets.add(socket);
-      socket.once('close', () => sockets.delete(socket));
+      // Only one connection exists at a time. Node's own handshake limit
+      // starts again with every byte, so it cannot bound a trickled one.
+      const timer = setTimeout(() => socket.destroy(), 10000);
+      handshake = { timer, began: performance.now() };
+      socket.once('close', () => {
+        clearTimeout(timer);
+        sockets.delete(socket);
+      });
     });
     server.maxConnections = 1;
     await new Promise((resolve, reject) => {
@@ -385,7 +512,7 @@ function recoveryDetail(recovery, reason) {
   const link = fixed(recovery.link, ['panel', 'private', 'page']);
   let detail = ` trigger=${trigger} link=${link}`;
   if (reason === 'retirement-failed') {
-    const step = fixed(recovery.retirement?.step, ['withdraw', 'registration', 'arm',
+    const step = fixed(recovery.retirement?.step, ['withdraw', 'registration', 'removal', 'arm',
       'attempt-close', 'display-drain', 'display-terminal', 'display-writes', 'display-input',
       'display-cleanup', 'input-join', 'input-cancel', 'startup-join', 'receiver-close',
       'controller-close', 'panel-counter']);
@@ -394,9 +521,10 @@ function recoveryDetail(recovery, reason) {
   return detail;
 }
 
-function kioskFailure(component, reason, phase, stage, confirmations, elapsed, now, observations = {}) {
+function kioskFailure(component, reason, phase, stage, confirmations, elapsed, now, observations = {},
+  event = 'failure') {
   const origin = fixed(component, ['display', 'private', 'renderer', 'dashboard', 'bridge',
-    'controller', 'listener', 'recovery']);
+    'controller', 'listener', 'recovery', 'login']);
   const current = fixed(phase, ['setup', 'receiver-request', 'receiver-proof', 'receiver-witness',
     'private-open', 'await-frame', 'native-stream', 'native-limit', 'native-covered', 'native-parse',
     'receiver-screen', 'public-101', 'public-admitted', 'baseline-written', 'renewal-check',
@@ -416,7 +544,11 @@ function kioskFailure(component, reason, phase, stage, confirmations, elapsed, n
     'product-upgrade-http-429', 'product-upgrade-http-500', 'product-upgrade-http-502',
     'product-upgrade-http-503', 'product-upgrade-http-other', 'renderer-lost', 'dashboard-lost',
     'bridge-lost', 'controller-lost', 'listener-lost', 'retirement-failed', 'rearm-failed',
-    'recovery-timeout', 'pause', 'private-refresh', 'visibility', 'invalid-url', 'invalid-display'];
+    'recovery-timeout', 'pause', 'private-refresh', 'visibility', 'invalid-url', 'invalid-display',
+    'screen-timeout', 'panel-protocol', 'request-timeout', 'connection-timeout',
+    'login-refused', 'login-interrupted', 'token-unknown', 'token-refused', 'account-refused',
+    'display-lost', 'display-test', 'sign-in', 'account', 'forbidden-address', 'page-unanswered',
+    'binding-changed', 'renderer'];
   const cause = fixed(reason, causes);
   const check = fixed(observations.check ?? cause, [...causes, 'baseline-limit', 'baseline-mask',
     'packet-limit', 'update-budget', 'private-inactive', 'private-unaccepted', 'pause-io', 'resume-io',
@@ -430,23 +562,42 @@ function kioskFailure(component, reason, phase, stage, confirmations, elapsed, n
     measure(Number.isFinite(at) && Number.isFinite(pong1) ? at - pong1 : NaN);
   // An owner failure is itself the local shutdown trigger when no earlier
   // stream or display event was observed. A close/error alone gives no direction.
-  const event = firstEvent ? fixed(firstEvent.kind, ['end', 'error', 'close', 'shutdown']) : 'shutdown';
+  const first = firstEvent ? fixed(firstEvent.kind, ['end', 'error', 'close', 'shutdown']) : 'shutdown';
   const source = firstEvent ? fixed(firstEvent.source,
     ['stream', 'socket', 'websocket', 'write', 'upgrade', 'display']) : origin;
-  const direction = event === 'end' ? 'inbound' : event === 'shutdown' ? 'local' : 'unknown';
+  const direction = first === 'end' ? 'inbound' : first === 'shutdown' ? 'local' : 'unknown';
   const flow = observations.pressure;
   const metric = key => !flow ? 'unavailable' :
     Number.isFinite(flow[key]) && flow[key] >= 0 ? bounded(flow[key]) : 'unknown';
   const write = flow && flow.writeMs === undefined ? 'none' : metric('writeMs');
-  return `guition kiosk failure: source=${origin} phase=${current} reason=${cause}` +
+  return `guition kiosk ${event}: source=${origin} phase=${current} reason=${cause}` +
     ` controller=${controller} pongs=${bounded(confirmations)} elapsed_ms=${bounded(elapsed)}` +
     ` pong1_age_ms=${offset(now)} update_messages=${measure(messages)} update_bytes=${measure(bytesWritten)}` +
     ` ping2_seen_ms=${offset(seen)} ping2_valid_ms=${offset(valid)}` +
-    ` first_event=${event} event_source=${source} direction=${direction} event_ms=${offset(firstEvent ? firstEvent.at : now)}` +
+    ` first_event=${first} event_source=${source} direction=${direction} event_ms=${offset(firstEvent ? firstEvent.at : now)}` +
     ` check=${check} queue_bytes=${metric('queued')} peak_bytes=${metric('peak')}` +
     ` inflight_bytes=${metric('inflight')} private_unread_bytes=${metric('unread')}` +
     ` paused=${metric('paused')} pause_count=${metric('pauseCount')} pause_ms=${metric('pauseMs')} write_ms=${write}`;
 }
+
+// Faults of one connection or of the page behind it. Everything else, also an
+// unknown code, stops the App: only the owner of a resource can declare it lost.
+const recoverable = new Set(['request-refused', 'upgrade-refused', 'websocket-refused',
+  'transport-closed', 'panel-protocol', 'connection-timeout', 'deadline-pre-pong', 'deadline-post-pong',
+  'dashboard-refused', 'identity-refused', 'witness-refused', 'screen-refused', 'screen-changed',
+  'screen-mismatch', 'screen-timeout', 'input-refused', 'login-refused', 'login-interrupted',
+  'pause', 'visibility']);
+// The page answered, but the screen did not follow it. Only a display test can
+// tell a healthy still page from a lost display.
+const suspectScreen = new Set(['screen-mismatch', 'screen-timeout']);
+// The App itself refused, on a page it still trusts. The page owner looks again
+// when the page is the cause, but not every cause is known. So count these.
+const ownRefusals = new Set(['witness-refused', 'dashboard-refused', 'identity-refused',
+  'screen-refused', 'screen-changed', 'input-refused']);
+// The limit for a whole login counts only while the App itself is at work: not
+// during the login at Home Assistant, nor once the panel has to answer.
+const ownWork = new Set(['receiver-witness', 'private-open', 'private-refresh', 'await-frame',
+  'native-stream', 'native-covered', 'receiver-screen']);
 
 async function kiosk(env, optionsText, ports) {
   // An explicit standalone entry point; the bridge is opt-in and loopback-only.
@@ -484,6 +635,8 @@ async function kiosk(env, optionsText, ports) {
     startGateway = startOwnedPrivateGateway,
     makeProductDisplay = makeOwnedProductDisplay,
     startReceiver = startOwnedReceiver,
+    testDisplay = screen.testProductDisplay, colourOnScreen = screen.colourOnScreen,
+    createAcceptedDifference = screen.createAcceptedDifference,
     beginAttempt = ({ binding, onNative, onLoss, current }) =>
       beginProductAttempt({ binding, pin: readPin(), onNative, onLoss, current }),
     makeProductPage = createProductPage,
@@ -504,7 +657,16 @@ async function kiosk(env, optionsText, ports) {
   let readyAt, diagnosticsClosed = false;
   let timer, stopping, kioskStartup, bridgeStartup, controllerStartup, gatewayStartup,
     receiverStartup, confirmations = 0, generation, initialGeneration, recovering,
-    rearm, retiring, resumePending, recoveryTimer, returnTimer;
+    rearm, retiring, resumePending, returnTimer;
+  // The current connection: its address and one limit for the whole login or
+  // page change. The framebuffer file and the display test outlive connections.
+  let peer, loginLeft = false, deadline, backing, displayTests = 0, testDue = false, colour, accepted;
+  let refusals = 0, unseen = 0, unseenSince, unseenLast, workSince, liveSince, freshDue = false;
+  const reported = new Map();
+  const ending = new AbortController();
+  const delays = createLoginDelays();
+  const tokens = createRevocations({ onDone: () => resume(),
+    onRefused: () => fatal('login', 'token-refused') });
   const navigable = remoteHost !== undefined;
   const interactive = env.GUITION_PRODUCT_INTERACTIVE === '1';
   const sustained = env.GUITION_PRODUCT_SUSTAINED === '1';
@@ -512,7 +674,7 @@ async function kiosk(env, optionsText, ports) {
   const origin = 'http://homeassistant:8123';
   async function startPanel() {
     if (setupOnly) throw Error('setup cannot start panel');
-    bridgeStartup = Promise.resolve(startBridge({ display: owned.display, socket,
+    bridgeStartup = Promise.resolve(startBridge({ display: owned.display, socket, signal: ending.signal,
       onLoss: () => fatal('bridge', 'bridge-lost') }));
     bridge = await bridgeStartup;
     scratch?.bridgeReady();
@@ -522,18 +684,36 @@ async function kiosk(env, optionsText, ports) {
       throw Error('bridge startup rejected');
     const epoch = navigable ? dashboard.epoch() : undefined;
     if (navigable && (!epoch || !dashboard.current(epoch))) throw Error('dashboard rejected');
-    initialGeneration = generation = { epoch };
-    await (generation.startup = startGeneration(generation));
+    initialGeneration = { epoch };
+    await begin(initialGeneration);
+  }
+
+  // Chromium starts on a local page. The App's page owner loads the dashboard
+  // itself; in every other mode nobody else would load Home Assistant. Any
+  // other address stays where it is, so an untrusted page is still refused.
+  async function openHome({ page, verify }) {
+    if (!page.url?.().startsWith('data:')) return;
+    await page.goto(origin + '/', { waitUntil: 'commit', timeout: 10000 });
+    // The target's own address can follow a moment after the page's.
+    for (let i = 0; i < 30 && !stopping && await verify() !== true; i++)
+      await new Promise(resolve => setTimeout(resolve, 100));
+    // A stop has already closed what there was; start nothing after it.
+    if (stopping || owned.loss()) throw Error('kiosk startup rejected');
   }
 
   async function startSetup() {
     const { original } = owned;
     const { page } = original;
-    if (page.url() === 'about:blank')
-      await page.waitForURL(url => url.origin === origin, { waitUntil: 'commit', timeout: 10000 });
-    if (!page.url().startsWith(origin + '/') || await original.verify() !== true ||
-        stopping || owned.loss() || !page.url().startsWith(origin + '/'))
-      throw Error('setup page rejected');
+    const trusted = () => !stopping && !owned.loss() && page.url().startsWith(origin + '/');
+    // A redirect to the sign-in page moves the page's and the target's address
+    // a moment apart. Only that may settle, within 3 s; all else is refused.
+    for (let i = 0, agreed = false; !agreed; i++) {
+      if (i) await new Promise(resolve => setTimeout(resolve, 100));
+      if (!trusted()) throw Error('setup page rejected');
+      agreed = await original.verify() === true;
+      if (!trusted() || (!agreed && (i === 30 || await original.owned() !== true)))
+        throw Error('setup page rejected');
+    }
     const done = new Promise(resolve => { resolveSetup = resolve; });
     setupOwner = ownSetupListener(original, browserOrigin, createSetupServer, fatal);
     await setupOwner.ready;
@@ -547,6 +727,15 @@ async function kiosk(env, optionsText, ports) {
       awaitPanelLogin();
     }).catch(fatal);
     return Object.freeze({ done, close: () => stop() });
+  }
+
+  // The App waits for its page as long as needed. The page owner does all of
+  // it: a signed-in panel account on the configured dashboard, no open dialog.
+  async function openPanel() {
+    await startPanel();
+    if (stopping) return;
+    announce('guition kiosk ready');
+    if (supervisedScratch) readyAt = performance.now();
   }
 
   // Give the operator the original browser immediately. Wait passively for HA
@@ -604,14 +793,12 @@ async function kiosk(env, optionsText, ports) {
       }
       clearTimeout(timer);
       await startPanel();
-      if (!stopping) {
-        announce('guition kiosk ready');
-        if (supervisedScratch && remoteHost !== undefined) readyAt = performance.now();
-      }
+      if (!stopping) announce('guition kiosk ready');
     }
     schedule();
   }
   function fatal(component, reason) {
+    if (stopping) return void stop(true).catch(() => { source.exitCode = 1; });
     if (readyAt !== undefined && !diagnosticsClosed) {
       diagnosticsClosed = true;
       try {
@@ -623,24 +810,80 @@ async function kiosk(env, optionsText, ports) {
           evidence.pongs, now - readyAt, now, evidence.observations) + recoveryDetail(recovering, reason));
       } catch { /* Reporting cannot prevent shutdown. */ }
     }
+    try {
+      if (reason === 'sign-in') console.error('guition panel is not signed in; enable setup and restart the App');
+      else if (reason === 'account') console.error('guition panel account refused; enable setup and restart the App');
+      else if (readyAt === undefined && component === 'dashboard' && navigable)
+        console.error('guition kiosk stopped: reason=' + fixed(reason, ['forbidden-address', 'page-unanswered', 'renderer']));
+    } catch { /* Reporting cannot prevent shutdown. */ }
     stop(true).catch(() => { source.exitCode = 1; });
+  }
+  function bindingCurrent() {
+    try {
+      const value = validateProductBinding(readBinding());
+      return Object.keys(productBinding).every(key => value[key] === productBinding[key]);
+    } catch { return false; }
   }
   function current(owner) {
     return !cancelled && !stopping && generation === owner && !owned.loss() &&
-      (!recovering || performance.now() - recovering.since < 30000) &&
       (!owner.session?.negotiated || owner.session.current()) &&
       (!navigable || dashboard.current(owner.epoch));
   }
+  // One limit for the whole login or page change, until the image is live. A
+  // second page change does not extend it.
+  function startDeadline(ms = 25000) {
+    if (!navigable || deadline) return;
+    workSince = performance.now() + ms - 25000;
+    deadline = setTimeout(() => {
+      deadline = undefined;
+      const channel = session?.channel;
+      session?.loss('connection-timeout');
+      channel?.close(); // Between two pages no display owns it.
+    }, Math.max(0, ms));
+  }
+  function endDeadline() {
+    clearTimeout(deadline);
+    deadline = undefined;
+  }
+  function disconnected() {
+    endDeadline();
+    steady();
+    session = undefined;
+  }
+  function live() {
+    endDeadline();
+    displayTests = unseen = 0;
+    liveSince ??= performance.now();
+    recovered();
+  }
+  // Only a picture that lasted ends the row that loads the page again: the same
+  // fault can return at every first touch. The row that stops the App ends at
+  // any picture. That one was proven, and someone may just keep swiping.
+  function steady() {
+    if (performance.now() - liveSince >= 30000) refusals = 0;
+    liveSince = undefined;
+  }
+  // True when the App has to stop. Every fifth in a row gets a new document. A
+  // stop needs twenty without any picture, over at least ten minutes: quicker
+  // ones could use up the restarts that Supervisor allows. The time limits
+  // inside a login start at nine seconds, and then Home Assistant may be the
+  // slow one. That never stops the App.
+  function refusedItself() {
+    freshDue ||= ++refusals % 5 === 0;
+    const now = performance.now();
+    if (now - workSince >= 8000) return false;
+    if (now - unseenLast >= 300000) unseen = 0; // A quiet time starts a new row.
+    unseenLast = now;
+    if (!unseen++) unseenSince = now;
+    return unseen >= 20 && now - unseenSince >= 600000;
+  }
   function recovered() {
     if (!recovering) return;
-    const elapsed = Math.floor(performance.now() - recovering.since);
-    if (!Number.isFinite(elapsed) || elapsed < 0 || elapsed >= 30000)
-      return fatal('recovery', 'recovery-timeout');
+    const elapsed = Math.max(0, Math.floor(performance.now() - recovering.since));
     const trigger = fixed(recovering.trigger, ['navigation', 'page', 'transport']);
     const link = fixed(recovering.link, ['panel', 'private', 'page']);
     const visible = recovering.visible;
     recovering = undefined;
-    clearTimeout(recoveryTimer);
     if (readyAt !== undefined && !diagnosticsClosed) {
       try {
         announce(`guition kiosk recovered: trigger=${trigger} elapsed_ms=${elapsed} link=${link}` +
@@ -648,26 +891,52 @@ async function kiosk(env, optionsText, ports) {
       } catch { /* Reporting cannot interrupt the stream. */ }
     }
   }
+  // One line per lost connection, but at most one a minute for the same fault.
+  function lossLine(component, reason, link = 'panel', evidence = snapshot(generation)) {
+    if (readyAt === undefined) return;
+    try {
+      const now = performance.now();
+      const phase = generation ? productDisplay?.phase?.() : session?.channel ? 'pause' : 'recovering';
+      return { at: now, key: [component, reason, phase, evidence.stage, link].join(' '),
+        text: kioskFailure(component, reason, phase, evidence.stage, evidence.pongs,
+          now - readyAt, now, evidence.observations, 'connection lost') +
+          recoveryDetail(recovering ?? { trigger: 'transport', link }) };
+    } catch { /* Reporting cannot interrupt recovery. */ }
+  }
+  function reportLoss(line) {
+    if (!line || diagnosticsClosed || line.at - (reported.get(line.key) ?? -Infinity) < 60000) return;
+    reported.set(line.key, line.at);
+    try { console.error(line.text); } catch { /* Reporting cannot interrupt recovery. */ }
+  }
+  function loginResult(result) {
+    const code = result?.code;
+    if (typeof result?.revoke === 'function') tokens.add(result.revoke, result.lastAttempt === true);
+    if (code === 'password-refused') delays.refused(peer);
+    else if (code === 'accepted') delays.accepted(peer);
+    else if (!['interrupted', 'token-held'].includes(code)) {
+      if (code === 'token-unknown') loginLeft = true;
+      fatal('login', code);
+    }
+  }
   function newSession() {
     const owner = {
-      current() {
-        if (session !== owner || cancelled || stopping || owned.loss() ||
-            (recovering && !(performance.now() - recovering.since < 30000))) return false;
-        try {
-          const value = validateProductBinding(readBinding());
-          return Object.keys(productBinding).every(key => value[key] === productBinding[key]);
-        } catch { return false; }
-      },
+      current: () => session === owner && !cancelled && !stopping && !owned.loss() && bindingCurrent(),
       loss(reason) {
         if (session !== owner || cancelled || stopping) return;
-        if (reason === 'transport-closed' && generation && current(generation))
-          receiverLoss(generation, reason);
-        else fatal('display', reason);
+        if (!recoverable.has(reason)) return fatal('display', reason);
+        if (!bindingCurrent()) return fatal('display', 'binding-changed');
+        if (generation && current(generation)) return receiverLoss(generation, reason);
+        // The page is changing: the previous display already retires. Drop the
+        // rest of the connection with it, including the listener.
+        if (session !== owner || generation) return;
+        reportLoss(lossLine('display', reason, 'panel', recovering?.retirement));
+        disconnected();
+        resume();
       },
       visible() {
         if (recovering) recovering.visible = Math.floor(performance.now() - recovering.since);
       },
-      resumed() { if (owner.current()) recovered(); }
+      resumed() { if (owner.current()) live(); }
     };
     return owner;
   }
@@ -679,48 +948,85 @@ async function kiosk(env, optionsText, ports) {
   }
   function receiverLoss(owner, reason, verifiedClose = false, detail, link = 'panel') {
     if (!current(owner)) return;
-    // A verified terminal Pong 2 permits retirement, never a live input lease.
-    const confirmed = confirmations >= 2 || (confirmations === 1 && verifiedClose === true);
-    if (!interactive || !confirmed || reason !== 'transport-closed' ||
-        (owner.session?.negotiated && !owner.session.channel?.published()))
-      return fatal('display', reason === 'product-refused' ? detail ?? reason : reason);
+    const code = reason === 'product-refused' ? detail ?? reason : reason;
+    if (!navigable) {
+      // A verified terminal Pong 2 permits retirement, never a live input lease.
+      const confirmed = confirmations >= 2 || (confirmations === 1 && verifiedClose === true);
+      if (!interactive || !confirmed || reason !== 'transport-closed') return fatal('display', code);
+    } else if (!recoverable.has(code)) return fatal('display', code);
+    if (suspectScreen.has(code)) {
+      // Each of these needs a display test before the listener opens again.
+      // After three of them without a live picture, another one is pointless.
+      if (displayTests === 3) return fatal('display', 'display-test');
+      displayTests++;
+      testDue = true;
+    }
+    if (navigable) {
+      steady();
+      if (ownRefusals.has(code) ||
+          (code === 'connection-timeout' && ownWork.has(owner.productDisplay?.phase?.()))) {
+        if (refusedItself()) return fatal('display', code);
+      }
+    }
+    owner.loss = lossLine('display', code, link);
     suspend('transport', link);
   }
-  function suspend(trigger, link = 'page') {
+  function suspend(trigger, link = 'page', refused = false) {
     if (cancelled || stopping || !bridgeStartup) return;
-    if (!recovering) {
-      recovering = { trigger, link, since: performance.now() };
-      recoveryTimer = setTimeout(() => fatal('recovery', 'recovery-timeout'), 30000);
-    }
+    recovering ??= { trigger, link, since: performance.now() };
     // The page has already revoked this epoch. Retire by owner reference,
     // not current(), and disarm the private connection in the same turn.
     const old = generation;
     if (!old) return;
-    const connected = trigger !== 'transport' && old.session?.negotiated;
-    if (old.session?.negotiated && !old.session.channel?.admitted())
-      return fatal('display', 'pause');
+    const phase = old.productDisplay?.phase?.();
+    if (refused && !['setup', 'renewed'].includes(phase)) {
+      // The page owner withdrew the page before the login could report it. That
+      // is never Home Assistant leaving, so it counts from the moment a panel
+      // connects until its picture has lasted.
+      const code = phase === 'receiver-witness' ? 'witness-refused' : 'dashboard-refused';
+      if (refusedItself()) return fatal('display', code);
+      old.loss = lossLine('display', code, link);
+    }
+    const channel = old.session?.channel;
+    const connected = trigger !== 'transport' && !!channel?.admitted() && channel.open();
     const evidence = recovering.retirement = snapshot(old);
+    const confirmed = confirmations > 0;
     generation = null;
     confirmations = 0;
     try {
       evidence.step = 'withdraw';
       if (connected) {
         old.productDisplay.withdrawDisplay();
-        old.barrier = old.session.channel.pause();
+        old.barrier = channel.pause();
+        startDeadline();
       } else {
-        session = undefined;
+        disconnected();
         old.productDisplay.withdraw?.();
       }
       evidence.step = 'registration';
       const stage = old.controller?.stage?.();
-      old.registered = old.configured || stage === 'configured' || trigger === 'transport';
-      if (old.registered) {
+      // The bridge only sends its first image to a panel it has registered.
+      const configured = old.configured || stage === 'configured' || confirmed;
+      // It numbers a panel when the private link opens, before asking for a login.
+      const opened = !configured && !!old.controller &&
+        (stage !== 'waiting' || old.attempt.requested?.() === true);
+      old.registered = configured || opened;
+      if (configured) {
         evidence.step = 'arm';
         old.controller.armRetirement(panelNumber);
-      } else if ((old.controller && !['waiting', 'request', 'proof', 'page-witness'].includes(stage)) ||
-          old.attempt.verified()) throw Error();
-      evidence.step = 'attempt-close';
-      old.attempt.close();
+      } else if (opened) {
+        // The bridge has this panel or is about to. Its private link stays open
+        // until that is certain; closing it then gives the exact removal notice.
+        evidence.step = 'removal';
+        old.removal = old.controller.removeOnly(panelNumber).then(done => {
+          old.attempt.close();
+          return done;
+        }).catch(() => false);
+      } else if (old.attempt.verified()) throw Error();
+      if (!opened) {
+        evidence.step = 'attempt-close';
+        old.attempt.close();
+      }
       if (!old.registered && old.controller) {
         old.unregisteredClose = Promise.resolve(old.controller.close()).then(() => true, () => false);
       }
@@ -731,6 +1037,65 @@ async function kiosk(env, optionsText, ports) {
     } catch { return fatal('recovery', 'retirement-failed'); }
     resume();
   }
+  async function retire(old) {
+    const evidence = recovering.retirement;
+    if (old.removal) {
+      evidence.step = 'removal';
+      if (await old.removal !== true) throw Error();
+    }
+    if (await old.drained !== true) {
+      evidence.step = old.productDisplay.closeFailure?.() ?? 'display-drain';
+      throw Error();
+    }
+    evidence.step = 'startup-join';
+    await old.startup;
+    await old.starting;
+    evidence.step = 'receiver-close';
+    if (!session) await closeReceiver();
+    evidence.step = 'controller-close';
+    if (old.unregisteredClose) {
+      if (!await old.unregisteredClose) throw Error();
+    } else await old.controller?.close();
+    controller = controllerStartup = undefined;
+    evidence.step = 'panel-counter';
+    if (old.registered && ++panelNumber > 0xffffffff) throw Error();
+    if (old.barrier && !await old.barrier && session && !stopping && !cancelled) throw Error();
+    if (stopping || cancelled) return;
+    // Only now is it an ordinary loss: a failed retirement has its own line.
+    reportLoss(old.loss);
+    productDisplay = attempt = retiring = recovering.retirement = undefined;
+  }
+  async function closeReceiver() {
+    const old = await receiverStartup ?? receiver;
+    receiver = receiverStartup = undefined;
+    await old?.close();
+  }
+  const halted = () => stopping || cancelled || owned.loss();
+  // No panel is connected here, so nobody ever sees the test colour.
+  async function checkDisplay() {
+    testDue = freshDue = false; // It ends with a new document as well.
+    const result = await testDisplay({ original: owned.original, display: owned.display, backing,
+      current: () => !halted() });
+    if (halted()) return;
+    const failure = { lost: 'display-lost', backing: 'screen-backing', owner: 'renderer-lost' }[result?.outcome];
+    if (failure || !['shown', 'no-answer'].includes(result?.outcome))
+      return fatal('renderer', failure ?? 'display-lost');
+    colour = result.outcome === 'shown' ? result.colour : undefined;
+    accepted = undefined;
+    // The page is ready again only as a new document, without the colour.
+    dashboard.reload();
+  }
+  // Briefly wait for the colour to go. If it stays, the next screen check
+  // refuses it and counts: waiting here for ever would never stop the App.
+  async function acceptDifference(epoch) {
+    accepted = { url: epoch.url, document: dashboard.document?.(),
+      difference: createAcceptedDifference(colour) };
+    for (let left = 20; left && !halted(); left--) {
+      if (!colourOnScreen({ display: owned.display, backing, colour })) break;
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    colour = undefined;
+  }
   function resume() {
     if (!bridge || !recovering || stopping || cancelled || generation) return;
     if (rearm) {
@@ -740,41 +1105,27 @@ async function kiosk(env, optionsText, ports) {
     rearm = (async () => {
       // A newer page may have arrived while starting the controller or
       // listener. Always join that start and retire it before trying again.
-      const old = retiring;
-      if (old) {
-        const evidence = recovering.retirement;
-        if (await old.drained !== true) {
-          evidence.step = old.productDisplay.closeFailure?.() ?? 'display-drain';
-          throw Error();
-        }
-        evidence.step = 'startup-join';
-        await old.startup;
-        await old.starting;
-        if (!old.barrier) {
-          evidence.step = 'receiver-close';
-          await old.receiver?.close();
-          receiver = receiverStartup = undefined;
-        }
-        evidence.step = 'controller-close';
-        if (old.unregisteredClose) {
-          if (!await old.unregisteredClose) throw Error();
-        } else await old.controller?.close();
-        controller = controllerStartup = undefined;
-        evidence.step = 'panel-counter';
-        if (old.registered && ++panelNumber > 0xffffffff) throw Error();
-        if (old.barrier && !await old.barrier) {
-          if (cancelled || stopping) return;
-          throw Error();
-        }
-        productDisplay = attempt = retiring = recovering.retirement = undefined;
+      if (retiring) await retire(retiring);
+      if (halted()) return;
+      if (!session) await closeReceiver();
+      if (halted() || tokens.pending()) return;
+      if (navigable && !bindingCurrent()) return fatal('recovery', 'binding-changed');
+      if (testDue) return await checkDisplay();
+      if (freshDue) {
+        freshDue = false;
+        return dashboard.reload();
       }
-      if (stopping || cancelled || owned.loss()) return;
-      const epoch = navigable ? dashboard.epoch() : undefined;
-      if (navigable && (!epoch || !dashboard.current(epoch))) return;
-      if (performance.now() - recovering.since >= 30000)
-        return fatal('recovery', 'recovery-timeout');
-      const next = generation = { epoch };
-      await (next.startup = startGeneration(next, true));
+      let epoch = navigable ? dashboard.epoch() : undefined;
+      if (navigable && !epoch) return;
+      if (colour !== undefined) await acceptDifference(epoch);
+      // The connection may have gone during any wait above.
+      while (!session && receiverStartup) await closeReceiver();
+      if (halted() || tokens.pending() || testDue) return;
+      if (navigable) {
+        epoch = dashboard.epoch();
+        if (!epoch || !dashboard.current(epoch)) return;
+      }
+      await begin({ epoch });
     })().catch(() => fatal('recovery', retiring ? 'retirement-failed' : 'rearm-failed'))
       .finally(() => {
         rearm = undefined;
@@ -784,8 +1135,17 @@ async function kiosk(env, optionsText, ports) {
         }
       });
   }
-  async function startGeneration(owner, fresh = false) {
+  function begin(owner) {
+    generation = owner;
+    return owner.startup = startGeneration(owner).catch(error => {
+      // A newer loss already retires it and joins each of its own starts.
+      if (!navigable || generation === owner || stopping) throw error;
+    });
+  }
+  async function startGeneration(owner) {
     const connected = !!session?.channel;
+    if (accepted && (accepted.url !== owner.epoch?.url || accepted.document !== dashboard.document?.()))
+      accepted = undefined;
     if (navigable && sustained && interactive) owner.session = session ??= newSession();
     const authority = { epoch: owner.epoch, current: () => current(owner) };
     productDisplay = makeProductDisplay({
@@ -797,8 +1157,17 @@ async function kiosk(env, optionsText, ports) {
       onPong: number => {
         if (!current(owner)) return;
         confirmations = number;
-        if (fresh && number >= 2 && !owner.session?.negotiated) recovered();
+        if (number >= 2 && !owner.session?.negotiated) live();
       },
+      ...(navigable && {
+        backing, accepted: accepted?.difference, login: { stopping: ending.signal, onLogin: loginResult },
+        onBacking: value => { backing ??= value; },
+        onRefused: reason => {
+          if (!current(owner)) return;
+          endDeadline();
+          reportLoss(lossLine('display', reason));
+        }
+      }),
       retireExpectedReceiver: () => {
         if (!current(owner) || !owner.controller || !owner.attempt ||
             owner.controller.configured() !== true)
@@ -807,14 +1176,15 @@ async function kiosk(env, optionsText, ports) {
         owner.attempt.close();
         return retired;
       },
-      ...(fresh || sustained ? { onAuthenticatedRequest: async (password, paint) => {
+      ...(recovering || sustained ? { onAuthenticatedRequest: async (password, paint) => {
         if (!current(owner) || (!recovering && !(sustained && owner === initialGeneration)) ||
             owner.attempt.active()) throw Error();
-        if (connected) {
+        if (connected) await startIPC();
+        if (paint) {
           owner.paint = paint;
-          await (owner.starting = startIPC());
           if (!current(owner) || !owner.controller || await paint.verify() !== true ||
-              !current(owner) || paint() !== true) throw Error();
+              !current(owner) || paint() !== true)
+            throw Object.assign(Error('page view changed'), { reason: 'dashboard-refused' });
         }
         await owner.attempt.open(password);
         owner.paint = undefined; // Only the private GET guard borrows this reference.
@@ -832,11 +1202,15 @@ async function kiosk(env, optionsText, ports) {
             ['product-upgrade-closed', 'product-upgrade-eof',
               'product-upgrade-transport'].includes(reason))
           receiverLoss(owner, 'transport-closed', false, undefined, 'private');
+        // The view changed before the private request was sent, not the link.
+        else if (reason === 'product-upgrade-write' && owner.paint && owner.paint() !== true)
+          receiverLoss(owner, 'dashboard-refused', false, undefined, 'private');
         else fatal('private', reason);
       } });
     owner.attempt = attempt;
     if (!current(owner)) throw Error('product attempt rejected');
-    async function startIPC() {
+    function startIPC() { return owner.starting = connectIPC(); }
+    async function connectIPC() {
       controllerStartup = Promise.resolve(startController({ socket, ...authority,
         binding: productBinding, dashboard, original: owned.original,
         currentBinding: readBinding, attempt: owner.attempt,
@@ -845,7 +1219,14 @@ async function kiosk(env, optionsText, ports) {
           owner.configured = true;
           owner.productDisplay.onConfigured();
         },
-        onLoss: () => { if (current(owner)) fatal('controller', 'controller-lost'); } }));
+        ...(navigable && { login: { stopping: ending.signal, onLogin: loginResult } }),
+        onLoss: reason => {
+          if (!current(owner)) return;
+          // The bridge's own login or its page check failed, not the bridge.
+          if (navigable && reason === 'login') receiverLoss(owner, 'login-interrupted', false, undefined, 'private');
+          else if (navigable && reason === 'page') receiverLoss(owner, 'dashboard-refused', false, undefined, 'private');
+          else fatal('controller', 'controller-lost');
+        } }));
       controller = owner.controller = await controllerStartup;
     }
     if (connected) {
@@ -860,6 +1241,13 @@ async function kiosk(env, optionsText, ports) {
       if (!current(owner)) return;
     }
     receiverStartup = Promise.resolve(startReceiver({ owner: productDisplay, [panelHost]: remoteHost,
+      ...(navigable && {
+        admit: address => !delays.delayed(address),
+        onAccept(address, began) {
+          peer = address;
+          startDeadline(25000 - (performance.now() - began));
+        }
+      }),
       onLoss: () => {
         if (owner.session ? session === owner.session : current(owner))
           fatal('listener', 'listener-lost');
@@ -867,71 +1255,93 @@ async function kiosk(env, optionsText, ports) {
     receiver = await receiverStartup;
     owner.receiver = receiver;
   }
+  // Startup that this stop itself cancelled is not a failure.
+  const join = async (startup, value) => {
+    try { return await startup ?? value; }
+    catch (error) {
+      if (!cancelled || !/:cancelled$/.test(error?.message)) source.exitCode = 1;
+      return value;
+    }
+  };
+  const step = async work => {
+    try { return await work(); }
+    catch { source.exitCode = 1; }
+  };
   function stop(failed = false, enrolled = false) {
     diagnosticsClosed = true;
     if (!enrolled) cancelled = true;
     if (failed) source.exitCode = 1;
-    if (!stopping) stopping = (async () => {
-      generation = null;
-      clearTimeout(timer);
-      clearTimeout(recoveryTimer);
-      clearTimeout(returnTimer);
-      const channel = session?.channel;
-      channel?.close();
-      session = undefined;
-      try { if (!retiring) productDisplay?.withdraw?.(); }
-      catch { source.exitCode = 1; }
-      // The outlet's loss signal releases a pending paint. Start disposal
-      // before joining the display that is waiting for that very signal.
-      async function closeDashboard() {
-        try { await dashboard?.close(); }
-        catch { source.exitCode = 1; }
+    if (stopping) return stopping;
+    const finished = {};
+    stopping = new Promise(resolve => { finished.resolve = resolve; });
+    // One clock from the first stop signal or fault. Supervisor waits 30 s.
+    const mark = ms => new Promise(resolve => { setTimeout(resolve, ms).unref?.(); });
+    const owners = mark(10000), renderer = mark(23000);
+    const force = setTimeout(() => {
+      if (!finished.done) source.exitCode = 1;
+      source.exit?.(source.exitCode ?? 0);
+    }, 25000);
+    generation = null;
+    for (const pending of [timer, returnTimer, deadline]) clearTimeout(pending);
+    // Both logins end now, each with at most one token request and one last
+    // revocation of its own. They run beside the rest, not after it.
+    ending.abort();
+    tokens.stop();
+    // Everything abandoned here is a failed stop. Its process ends at 25 s.
+    const by = async (work, until) => {
+      if (await Promise.race([work.then(() => true), until.then(() => false)]) !== true) source.exitCode = 1;
+    };
+    void (async () => {
+      await by(stopOwners(), owners);
+      if (!await Promise.race([tokens.settled(), Promise.resolve().then(() => !tokens.pending())]) || loginLeft) {
+        source.exitCode = 1;
+        console.error('guition login may still be valid; remove it in the panel user profile in Home Assistant');
       }
-      const disposing = channel && closeDashboard();
-      if (setupOwner) {
-        try { await setupOwner.close(); }
-        catch { source.exitCode = 1; }
-      }
-      // Join retirement or successful late startup before closing its owners.
-      // A pending terminal postcheck still needs the private attempt alive.
-      if (rearm) await rearm;
-      if (productDisplay?.terminalCheck) await productDisplay.terminalCheck;
-      try { attempt?.close(); }
-      catch { source.exitCode = 1; }
-      try { if (await productDisplay?.close() === false) source.exitCode = 1; }
-      catch { source.exitCode = 1; }
-      try { receiver = await receiverStartup ?? receiver; }
-      catch { source.exitCode = 1; }
-      try { await receiver?.close(); }
-      catch { source.exitCode = 1; }
-      try { gateway = await gatewayStartup ?? gateway; }
-      catch { source.exitCode = 1; }
-      try { await gateway?.close(); }
-      catch { source.exitCode = 1; }
-      try { controller = await controllerStartup ?? controller; }
-      catch { source.exitCode = 1; }
-      try { await controller?.close(); }
-      catch { source.exitCode = 1; }
-      try { bridge = await bridgeStartup ?? bridge; }
-      catch { source.exitCode = 1; }
-      try { await bridge?.close(); }
-      catch { source.exitCode = 1; }
-      await (disposing ?? closeDashboard());
-      try { owned = await kioskStartup ?? owned; }
-      catch { source.exitCode = 1; }
-      try { await owned?.close(); }
-      catch { source.exitCode = 1; }
-      try {
-        if (supervisedScratch && privateDirectoryId(directory) !== displayId)
-          throw Error('display directory changed');
-        fs.rmdirSync(directory);
-      }
-      catch { source.exitCode = 1; }
-      try { scratch?.close(); }
-      catch { source.exitCode = 1; }
+      await by(stopRenderer(), renderer);
       resolveSetup?.(enrolled && !cancelled && !source.exitCode ? 'enrolled' : 'cancelled');
+      finished.done = true;
+      force.unref?.();
+      finished.resolve();
     })();
     return stopping;
+  }
+  async function stopOwners() {
+    const channel = session?.channel;
+    channel?.close();
+    session = undefined;
+    try { if (!retiring) productDisplay?.withdraw?.(); }
+    catch { source.exitCode = 1; }
+    // The outlet's loss signal releases a pending paint. Start disposal
+    // before joining the display that is waiting for that very signal.
+    const closeDashboard = () => step(() => dashboard?.close());
+    const disposing = channel && closeDashboard();
+    if (setupOwner) await step(() => setupOwner.close());
+    // Join retirement or successful late startup before closing its owners.
+    // A pending terminal postcheck still needs the private attempt alive.
+    if (rearm) await rearm;
+    if (productDisplay?.terminalCheck) await productDisplay.terminalCheck;
+    await step(() => attempt?.close());
+    await step(async () => { if (await productDisplay?.close() === false) throw Error(); });
+    receiver = await join(receiverStartup, receiver);
+    await step(() => receiver?.close());
+    gateway = await join(gatewayStartup, gateway);
+    await step(() => gateway?.close());
+    controller = await join(controllerStartup, controller);
+    await step(() => controller?.close());
+    bridge = await join(bridgeStartup, bridge);
+    await step(() => bridge?.close());
+    await (disposing ?? closeDashboard());
+    await tokens.settled();
+  }
+  async function stopRenderer() {
+    owned = await join(kioskStartup, owned);
+    await step(() => owned?.close());
+    await step(() => {
+      if (supervisedScratch && privateDirectoryId(directory) !== displayId)
+        throw Error('display directory changed');
+      fs.rmdirSync(directory);
+    });
+    await step(() => scratch?.close());
   }
   for (const signal of ['SIGINT', 'SIGTERM']) source.once(signal, () => {
     stop().catch(() => { source.exitCode = 1; });
@@ -940,7 +1350,7 @@ async function kiosk(env, optionsText, ports) {
     if (supervisedScratch) scratch = createAppScratch();
     socket = scratch?.socket ?? base + '/bridge.sock';
     kioskStartup = Promise.resolve(startKiosk({
-      directory, attach: !!productBinding,
+      directory, attach: !!productBinding, signal: ending.signal,
       ...(persistent ? { persistentPanelUserId: productBinding.user_id } :
         { profile: base + '/chromium' }),
       onLoss: () => {
@@ -952,16 +1362,24 @@ async function kiosk(env, optionsText, ports) {
     if (stopping || owned.loss()) throw Error('kiosk startup rejected');
     if (env.GUITION_BRIDGE_LIFECYCLE === '1') {
       if (!owned.original) throw Error('kiosk original page rejected');
+      if (!navigable) await openHome(owned.original);
       if (setupOnly) return await startSetup();
       dashboard = makeProductPage({ original: owned.original, binding: productBinding,
         origin,
         ...(navigable ? { startPath: productBinding.dashboard_path,
-          onSuspend: reason => suspend(reason === 'navigation' ? 'navigation' : 'page'),
+          onSuspend: reason => suspend(reason === 'navigation' ? 'navigation' : 'page', 'page', reason === 'refused'),
+          // A reload ends a touch first. It never waits for a login or token.
+          beforeReload: async () => { await retiring?.productDisplay.releaseTouch?.(); },
           onReady: epoch => {
-            if (!stopping && recovering && dashboard.current(epoch)) resume();
+            if (stopping) return;
+            tokens.retry();
+            if (!bridgeStartup) openPanel().catch(() => { if (!stopping) fatal(); });
+            else if (recovering && dashboard.current(epoch)) resume();
           } } : {}),
-        onLoss: () => fatal('dashboard', 'dashboard-lost') });
-      if (persistent) awaitPanelLogin();
+        onLoss: reason => fatal('dashboard', navigable && ['sign-in', 'account', 'forbidden-address',
+          'page-unanswered', 'renderer'].includes(reason) ? reason : 'dashboard-lost') });
+      if (navigable) returnTimer = setTimeout(() => { if (!stopping) dashboard.start(); }, 200);
+      else if (persistent) awaitPanelLogin();
       else {
         dashboard.start();
         await startPanel();
@@ -990,7 +1408,10 @@ async function kiosk(env, optionsText, ports) {
       productReceiverStopped: () => productDisplay?.receiverStopped() === true,
       controllerStage: () => controller?.stage() ?? 'none' }) : owned;
   } catch (error) {
-    await stop(true);
+    // A stop during startup cancels it. That is an orderly end, not a fault.
+    const ended = cancelled && (source.exitCode ?? 0) === 0;
+    await stop(!ended);
+    if (ended && !source.exitCode) error.ended = true;
     if (setupOnly) throw Error('setup startup rejected');
     throw error;
   }
@@ -1069,7 +1490,8 @@ function main() {
   if (process.argv.length !== 2) throw new Error('invalid invocation');
   if (process.env.GUITION_MODE !== 'standalone' || Object.hasOwn(process.env, 'SUPERVISOR_TOKEN')) {
     const startup = { stage: 'environment' };
-    supervised(startup).catch(() => {
+    supervised(startup).catch(error => {
+      if (error?.ended) return;
       console.error('guition startup rejected: ' + startup.stage);
       process.exitCode = 1;
     });
@@ -1504,4 +1926,4 @@ function createBCustody({ scope, store, source, clock, startupUntil, notify, fai
 }
 
 module.exports = { leafPin, start, forwardSignals, kiosk, startOwnedBridge,
-  startOwnedPrivateGateway, startOwnedReceiver, createEvidenceStore, createBCustody };
+  startOwnedPrivateGateway, startOwnedReceiver, createLoginDelays, createRevocations, createEvidenceStore, createBCustody };

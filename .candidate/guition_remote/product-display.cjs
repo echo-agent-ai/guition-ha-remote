@@ -27,6 +27,7 @@ function deferred() {
 function navigationChannel({ session, clock, upgrade, ws, external, key, initial }) {
   let child = initial, peer, lease, stopped = false, admitted = false;
   let n = 1, phase = 'baseline', retiring, barrier, candidate, echoed, outstanding = false;
+  let arriving = false;
   let tail = Promise.resolve();
   const current = () => !stopped && session.current();
   const owns = owner => current() && child === owner;
@@ -39,9 +40,10 @@ function navigationChannel({ session, clock, upgrade, ws, external, key, initial
   }
   function fail(reason = 'websocket-refused') {
     if (stopped) return;
-    const recoverable = phase === 'live' && reason === 'transport-closed';
+    // The panel did nothing wrong when its message met a display already refused.
+    if (reason === 'websocket-refused') reason = child?.failure() ?? reason;
     close();
-    session.loss(recoverable ? reason : reason === 'transport-closed' ? 'websocket-refused' : reason);
+    session.loss(reason);
   }
   function write(bytes, guard, pong = false) {
     const result = tail.then(async () => {
@@ -150,7 +152,7 @@ function navigationChannel({ session, clock, upgrade, ws, external, key, initial
       if (type === 0x93 && phase === 'covered' && owner.live() && owner.confirmed()) {
         phase = 'visible';
         session.visible();
-        void resume(owner).catch(() => { if (owns(owner)) fail('visibility'); });
+        void resume(owner).catch(() => { if (owns(owner)) fail(owner.failure() ?? 'visibility'); });
         return true;
       }
       return type === 0x94 && phase === 'live' && owner.contact(body);
@@ -188,7 +190,8 @@ function navigationChannel({ session, clock, upgrade, ws, external, key, initial
   function start() {
     lease = challenge({
       clock, admitUntil: clock.now() + 30000, check, writePong,
-      fail: () => fail('deadline-post-pong'),
+      // Only the panel's own message can be refused while it is being read.
+      fail: () => fail(child?.failure() ?? (arriving ? 'panel-protocol' : 'deadline-post-pong')),
       onValidated: (_seq, at) => child?.observe('ping-valid', at),
       onLease(_seq, cut) {
         outstanding = false;
@@ -214,12 +217,15 @@ function navigationChannel({ session, clock, upgrade, ws, external, key, initial
         outstanding = true;
         candidate = ['covered', 'visible', 'live'].includes(phase) ? child : undefined;
         candidate?.renewing();
-        void lease.ping(payload, at).catch(() => fail());
+        arriving = true;
+        const answered = lease.ping(payload, at);
+        arriving = false;
+        answered.catch(() => fail());
       }
     });
     return baseline(child);
   }
-  return Object.freeze({ start, close, pause, refresh, baseline,
+  return Object.freeze({ start, close, pause, refresh, baseline, open: current,
     admitted: () => admitted, published: () => phase === 'live',
     resumed: owner => child === owner && phase === 'live',
     drained: () => peer?.drained(), update: (owner, bytes) =>
@@ -230,7 +236,8 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
   attempt, configured, original, dashboard, display, remoteHost, epoch, current, session,
   checkScreen = checkProductScreen, checkContinuity = checkProductContinuity,
   nativeReader = checkedNativeReader, onLoss,
-  retireExpectedReceiver, onAuthenticatedRequest,
+  retireExpectedReceiver, onAuthenticatedRequest, onRefused = () => {},
+  backing, onBacking = () => {}, accepted,
   authenticate, createWitness, ws, upgrade = upgradePublic, clock = {
     now: () => performance.now(),
     at: (until, callback) => {
@@ -268,10 +275,9 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
   let phase = 'setup', admissionFailure;
   let firstFailure, prepareFailure, pongCompleted = false, renewalUntil;
   let terminalCheck, settleTerminal;
-  let backing;
   const codes = new Set(['deadline-pre-pong', 'deadline-post-pong',
     'dashboard-refused', 'identity-refused', 'screen-refused', 'screen-changed',
-    'screen-mismatch', 'screen-backing', 'screen-format', 'transport-closed',
+    'screen-mismatch', 'screen-timeout', 'screen-backing', 'screen-format', 'transport-closed',
     'native-parse', 'native-queue', 'invalid-url', 'invalid-display',
     'input-refused', 'product-refused']);
   let baselineBytes = 0;
@@ -280,7 +286,7 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
   let renewalPending = false, updateWake, nextUpdate;
   let peak = 0, pauseCount = 0, pausedAt, pauseMs = 0;
   let inflight = 0, writeStart, lastWrite, failedCheck, failureSnapshot, issuing = false;
-  let updateBytes = 0, pending, external, peer, lease, wake, timer, pumping = false;
+  let updateBytes = 0, pending, login, proof, external, peer, lease, wake, timer, pumping = false;
   let confirmations = 0;
   let confirmedUntil = -Infinity;
   const controller = new AbortController();
@@ -337,7 +343,14 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
     catch { failedCheck ??= fallback; }
   }
   function live(identify = false, waiting = false) {
-    if (!active() || (paint && !paint())) return false;
+    if (!active()) return false;
+    if (paint && !paint()) {
+      // An ordinary view change at the same address. Whoever stops here
+      // reports this reason: it costs the connection, never the App.
+      failedCheck ??= 'dashboard-refused';
+      prepareFailure ??= 'dashboard-refused';
+      return false;
+    }
     const link = attempt();
     if (link?.verified() !== true) {
       if (!waiting) privateFailure(link, 'identity-refused');
@@ -367,8 +380,7 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
   const input = profile === 'product-interactive-v1' ? createProductInput({
     current: inputCurrent,
     check: () => prepare(false),
-    dispatch: (kind, x, y, allowed) => current ?
-      original.touch(kind, x, y, allowed) : original.touch(kind, x, y),
+    dispatch: (kind, x, y, allowed, handed) => original.touch(kind, x, y, allowed, handed),
     cancel: () => original.touchCancel(),
     onLoss: () => fault('input-refused')
   }) : null;
@@ -377,7 +389,7 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
     contact: bytes => input.accept(bytes), discard: bytes => input.discard(bytes),
     check: () => input.serialize(() => prepare(false)),
     confirmed: () => confirmations >= 2 && clock.now() < confirmedUntil,
-    secondPending: () => confirmations === 1,
+    secondPending: () => confirmations === 1, failure: () => prepareFailure,
     renewing() { renewalPending = true; },
     credit(until) {
       confirmedUntil = until;
@@ -398,6 +410,17 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
         .catch(() => fault(undefined, false, admissionFailure));
     }
   };
+  // A local fault stays without detail. These three name the panel's part.
+  function panelDetail() {
+    if (['update-submission', 'update-completion'].includes(failedCheck)) return 'websocket-refused';
+    if (failedCheck === 'expired-credit') return 'deadline-pre-pong';
+    if (failedCheck === 'challenge') return 'panel-protocol';
+  }
+  function dropProof() {
+    const old = proof;
+    proof = undefined;
+    try { old?.discard(); } catch { cleanupSafe = false; }
+  }
   function finishReceiver() {
     if (receiverClosed) return;
     receiverClosed = true;
@@ -432,6 +455,7 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
     updates.length = 0;
     updateBytes = 0;
     controller.abort();
+    dropProof();
     clearTimeout(timer);
     lease?.stop();
     peer?.abort();
@@ -452,11 +476,11 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
     if (!input || confirmations !== 1 || !pongCompleted) return fault('transport-closed');
     if (external.errored) {
       failedCheck ??= 'terminal-error';
-      return fault('product-refused');
+      return fault('product-refused', false, 'transport-closed');
     }
     if (external.readableLength !== 0) {
       failedCheck ??= 'terminal-unread';
-      return fault('product-refused');
+      return fault('product-refused', false, 'panel-protocol');
     }
     // Pong 2 reached the wire, but its continuity check still owns the original
     // deadline. Fence the peer now; only the challenge may finish that proof.
@@ -558,11 +582,11 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
       }
       pumping = true;
       void runUpdate();
-    } catch { fault(); }
+    } catch { fault(undefined, false, panelDetail()); }
   }
   async function runUpdate() {
     try { await input.serialize(writeUpdate); }
-    catch { fault(); }
+    catch { fault(undefined, false, panelDetail()); }
     finally {
       pumping = false;
       // Recheck the real queue, including intake during resume or finalization.
@@ -684,7 +708,12 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
       await requireCheck('screen-refused', () => screen({
         original, dashboard, display, binding, backing, epoch, current: active,
         ...(fullScreen && paint ? { paint } : {}),
-        onBacking: value => { if (active() && !backing) backing = value; },
+        ...(fullScreen && accepted ? { accepted } : {}),
+        onBacking: value => {
+          if (!active() || backing) return;
+          backing = value;
+          onBacking(value);
+        },
         onFailure: code => { if (codes.has(code)) prepareFailure ??= code; }
       }));
       if (!live(true)) throw Error();
@@ -695,6 +724,7 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
   async function awaitReady() {
     while (active()) {
       if (full && live(false, true)) return;
+      if (prepareFailure) break; // A lost paint proof never comes back.
       await new Promise(resolve => { wake = resolve; });
     }
     throw Error('product display rejected');
@@ -711,10 +741,37 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
     if (lan) phase = 'receiver-request';
     const reader = requestReader({ authority: lan ? remoteHost + ':3000' : '127.0.0.1:3000',
       panelId: binding.panel_id, username: binding.login, navigation: supervised });
-    socket.on('error', receiverError);
-    socket.on('end', receiverEnd);
-    socket.on('close', receiverClose);
-    timer = setTimeout(() => fault('deadline-pre-pong'), 30000);
+    // Until a complete, valid request arrives nothing else has started. The
+    // supervised listener then keeps this owner for the next connection.
+    let release;
+    function attach() {
+      socket.on('error', receiverError);
+      socket.on('end', receiverEnd);
+      socket.on('close', receiverClose);
+    }
+    if (supervised) {
+      const failed = () => release('transport-closed');
+      release = reason => {
+        if (external !== socket) return;
+        clearTimeout(timer);
+        socket.removeListener('readable', readRequest);
+        for (const event of ['end', 'close']) socket.off(event, failed);
+        external = undefined;
+        phase = 'setup';
+        socket.destroy(); // The error listener stays for its last event.
+        onRefused(reason);
+      };
+      for (const event of ['error', 'end', 'close']) socket.on(event, failed);
+      timer = setTimeout(() => release('request-timeout'), 5000);
+      release.done = () => {
+        clearTimeout(timer);
+        for (const event of ['error', 'end', 'close']) socket.off(event, failed);
+        attach();
+      };
+    } else {
+      attach();
+      timer = setTimeout(() => fault('deadline-pre-pong'), 30000);
+    }
     function readRequest() {
       try {
         if (!active() || socket.readableLength > 4096 ||
@@ -727,10 +784,21 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
           if (!supervised) throw Error();
           session.negotiated = true;
         }
+        release?.done();
         phase = 'receiver-request';
         socket.removeListener('readable', readRequest);
         pending = admit(submission).catch(() => fault(undefined, false, admissionFailure));
-      } catch { fault(undefined, false, 'request-refused'); }
+      } catch {
+        if (release) return release('request-refused');
+        if (!lan) return fault(undefined, false, 'request-refused');
+        clearTimeout(timer);
+        detach();
+        socket.removeListener('readable', readRequest);
+        socket.on('error', () => {});
+        external = undefined;
+        socket.destroy();
+        onRefused('request-refused');
+      }
     }
     socket.on('readable', readRequest);
   }
@@ -759,8 +827,27 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
     }
     await admitLegacy(submission.key);
   }
+  // The only step that owns something outside the page: a token that must be
+  // revoked. Retirement joins it, but none of the page checks that follow.
+  async function signIn(submission) {
+    let outcome;
+    try {
+      const result = await authenticate({ username: submission.username,
+        password: submission.password, signal: controller.signal,
+        report: value => { outcome = value; } });
+      if (typeof result?.witness === 'function' && typeof result.discard === 'function')
+        proof = result;
+    } finally {
+      // Without a proof or an outcome nobody knows whether a token was left behind.
+      if (!proof && !outcome) cleanupSafe = false;
+      if (!active()) dropProof();
+    }
+    if (proof) return;
+    if (outcome) admissionFailure = outcome.code === 'password-refused' ? 'login-refused' : 'login-interrupted';
+    throw Error();
+  }
   async function authorize(submission, refresh) {
-    let proof, witness;
+    let witness;
     try {
       phase = 'receiver-proof';
       if (!onAuthenticatedRequest && !attempt()?.active()) throw Error();
@@ -770,14 +857,7 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
       }
       if (!active() || controller.signal.aborted) throw Error();
       admissionFailure = 'auth-refused';
-      try {
-        proof = await authenticate({ username: submission.username,
-          password: submission.password, signal: controller.signal });
-      } finally {
-        // A missing proof cannot distinguish refused credentials from failed revocation.
-        if (typeof proof?.witness !== 'function' || typeof proof.discard !== 'function')
-          cleanupSafe = false;
-      }
+      await (login = signIn(submission));
       if (!active() || !cleanupSafe) throw Error();
       if (lan) phase = 'receiver-witness';
       admissionFailure = 'witness-refused';
@@ -785,7 +865,7 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
       if (!active() || await proof.witness(witness) !== true || !active()) throw Error();
       admissionFailure = 'proof-cleanup';
     } finally {
-      try { proof?.discard(); } catch { cleanupSafe = false; }
+      dropProof();
       try { await witness?.close(); } catch { cleanupSafe = false; }
       if (!cleanupSafe) {
         closeFailure ??= 'display-cleanup';
@@ -794,14 +874,21 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
     }
     if (!active()) throw Error();
     if (onAuthenticatedRequest) {
-      if (refresh) {
-        phase = 'private-refresh';
-        paint = await dashboard.paint(epoch);
-        if (!active() || paint() !== true) throw Error();
+      try {
+        // Every image starts with this proof, not only a connected page change.
+        if (refresh || (epoch && typeof dashboard.paint === 'function')) {
+          if (refresh) phase = 'private-refresh';
+          admissionFailure = 'dashboard-refused';
+          paint = await dashboard.paint(epoch);
+          if (!active() || paint() !== true) throw Error();
+        }
+        if (lan) phase = 'private-open';
+        admissionFailure = 'private-open-refused';
+        await onAuthenticatedRequest(submission.password, paint);
+      } catch (error) {
+        if (codes.has(error?.reason)) admissionFailure = error.reason;
+        throw error;
       }
-      if (lan) phase = 'private-open';
-      admissionFailure = 'private-open-refused';
-      await onAuthenticatedRequest(submission.password, paint);
       if (!active()) throw Error();
       if (lan && phase === 'private-open') phase = 'await-frame';
     }
@@ -828,7 +915,7 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
         if (!expired) failedCheck ??= prepareFailure ?? 'challenge';
         fault(prepareFailure ?? (expired ?
           (pongCompleted ? 'deadline-post-pong' : 'deadline-pre-pong') :
-          'product-refused'));
+          'product-refused'), false, panelDetail());
       },
       async check(number, until) {
         phase = 'renewal-check';
@@ -867,7 +954,10 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
         confirmations = number;
         pongCompleted = false;
         renewalUntil = undefined;
-        if (number >= 2) confirmedUntil = until;
+        if (number >= 2) {
+          confirmedUntil = until;
+          paint = undefined; // As in published(): this image is live now.
+        }
         phase = number === 1 ? 'confirmed-1' : number === 2 ? 'confirmed-2' : 'renewed';
         onPong(number);
         if (!active()) return;
@@ -911,6 +1001,7 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
     cancelUpdate();
     input?.withdraw();
     controller.abort();
+    dropProof();
     clearTimeout(timer);
     signalReady();
     baseline.length = 0;
@@ -927,7 +1018,8 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
   async function join(displayOnly) {
     let timeout, step = 'display-terminal';
     try {
-      const verified = !terminalCheck || await terminalCheck;
+      // The App retires a connection from any phase, so it needs no such proof.
+      const verified = !terminalCheck || await terminalCheck || !!epoch;
       if (!verified) closeFailure ??= step;
       step = 'withdraw';
       if (displayOnly) withdrawDisplay();
@@ -952,7 +1044,8 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
         throw error;
       });
       step = 'display-drain';
-      const [inputSafe, written] = await Promise.all([contacts, writes, pending]);
+      const [inputSafe, written] = await Promise.all([contacts, writes,
+        epoch ? login?.catch(() => {}) : pending]);
       return verified && inputSafe !== false && written && cleanupSafe;
     } catch (error) {
       closeFailure ??= step;
@@ -971,6 +1064,8 @@ function createProductDisplay({ binding, profile = 'product-display-v1', sustain
   return Object.freeze({ onNative, onConfigured: signalReady, accept, prepare, withdraw, close, observations,
     withdrawDisplay, joinDisplay: () => closing ??= join(true),
     refresh: () => channel().refresh(child),
+    // A reload waits for a touch that Chromium may still hold, and only for that.
+    releaseTouch: () => input ? input.close() : Promise.resolve(true),
     closeFailure: () => closeFailure,
     allowReceiverClose, receiverStopped: () => receiverRetired,
     frame: () => frame, phase: () => phase, stage: () => firstFailure ?? phase, baseline: () => baseline.slice(),

@@ -159,7 +159,7 @@ function activatePanelSetup({ mode, browserOrigin, original }) {
       typeof original?.verify !== 'function' || !local(page) || claimed.has(page))
     throw Error('setup unavailable');
   claimed.add(page);
-  let operator, admin, running, idle, closing, failed = false, resolveDone;
+  let operator, admin, running, idle, closing, failed = false, navigations = 0, resolveDone;
   const done = new Promise(resolve => { resolveDone = resolve; });
   const deadline = setTimeout(shutdown, 15 * 60 * 1000);
   function renew() {
@@ -167,14 +167,23 @@ function activatePanelSetup({ mode, browserOrigin, original }) {
     idle = setTimeout(shutdown, 15000);
   }
   function navigate(frame) {
+    navigations++;
     if (!local(frame)) shutdown();
   }
   const listeners = { framenavigated: navigate, popup: shutdown, close: shutdown, crash: shutdown };
   for (const [event, listener] of Object.entries(listeners)) page.on(event, listener);
 
-  async function verified() {
-    return local(page) && await original.verify() === true && local(page) &&
-      page.frames().every(local);
+  // During a navigation the page's and the target's address differ for a
+  // moment. Only that may settle, within 3 s; all else is refused at once.
+  async function verified(ended = () => closing) {
+    const trusted = () => local(page) && page.frames().every(local);
+    for (let i = 0; trusted(); i++) {
+      const agreed = await original.verify() === true;
+      if (agreed || !trusted()) return agreed && trusted();
+      if (ended() || i === 30 || await original.owned?.() !== true) return false;
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    return false;
   }
   function shutdown() {
     failed = true;
@@ -189,7 +198,7 @@ function activatePanelSetup({ mode, browserOrigin, original }) {
       try {
         running?.cancel?.();
         await running?.task;
-        if (!failed && !await verified()) failed = true;
+        if (!failed && !await verified(() => failed)) failed = true;
       } catch { failed = true; }
       clearTimeout(deadline);
       for (const [event, listener] of Object.entries(listeners)) page.off(event, listener);
@@ -241,7 +250,7 @@ function activatePanelSetup({ mode, browserOrigin, original }) {
     running = job;
     job.task = Promise.resolve().then(async () => {
       if (closing) return reply(410);
-      let input;
+      let input, before = navigations;
       if (req.url === '/input') {
         job.cancel = () => req.destroy();
         input = await readInput(req, page);
@@ -249,8 +258,9 @@ function activatePanelSetup({ mode, browserOrigin, original }) {
         if (!input) return reply(400);
       }
       if (closing) return reply(410);
-      if (!await verified()) throw Error();
+      const allowed = await verified();
       if (closing) return reply(410);
+      if (!allowed) throw Error();
       renew();
       if (req.url === '/open') {
         admin = user;
@@ -259,14 +269,22 @@ function activatePanelSetup({ mode, browserOrigin, original }) {
         return reply(200, operator);
       }
       if (input) {
-        await input();
+        // It was meant for the page before a navigation, not for the next one.
+        if (navigations === before) await input();
         return reply(closing ? 410 : 204);
       }
-      const frame = await page.screenshot({ type: 'jpeg', quality: 80, scale: 'css',
-        fullPage: false, timeout: 5000 });
-      if (closing) return reply(410);
-      if (!await verified()) throw Error();
-      if (closing) return reply(410);
+      // A navigation can cut an image off or leave it out of date: take another.
+      let frame;
+      for (let i = 0; !frame; i++) {
+        before = navigations;
+        frame = await page.screenshot({ type: 'jpeg', quality: 80, scale: 'css',
+          fullPage: false, timeout: 5000 }).catch(() => undefined);
+        if (closing) return reply(410);
+        const same = await verified();
+        if (closing) return reply(410);
+        if (!same || (navigations === before ? !frame : i === 10)) throw Error();
+        if (navigations !== before) frame = undefined;
+      }
       res.setHeader('Content-Type', 'image/jpeg');
       // end() may only enqueue bytes. Hold the lease through flush or abort.
       await new Promise(resolve => {

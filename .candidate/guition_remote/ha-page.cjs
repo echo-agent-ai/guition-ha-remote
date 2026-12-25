@@ -318,9 +318,15 @@ function createPageSession(options, cleanup) {
 
 // One handle per main document. Keep DOM references in the page across SPA
 // epoch changes: sampling the old view *after* pushState can miss the commit.
+// `visit` is the current address: when it was entered, what was on the page
+// before it and, once known, the proof that the page is new. It outlives
+// stop() and arm(), so a reconnect does not need new proof.
 function trackOutlet() {
   const root = document.querySelector('home-assistant');
-  let active, outgoing;
+  const limit = 3000;
+  // Monotonic in every browser, so a corrected system clock cannot stretch 3 s.
+  const clock = () => window.performance ? window.performance.now() : Date.now();
+  let active, visit, pending;
   const visible = node => {
     if (!node.isConnected || node.closest('[hidden],[inert],[aria-hidden=true]')) return false;
     const style = window.getComputedStyle(node);
@@ -372,6 +378,40 @@ function trackOutlet() {
     const panels = find(resolver, '*').filter(node => node.localName.startsWith('ha-panel-'));
     if (panels.length === 1) return panels[0];
   }
+  const gone = nodes => nodes.every(node => !node.isConnected);
+  const layoutsOf = view => [view, view?.shadowRoot].flatMap(tree =>
+    Array.from(tree?.children ?? []).filter(node => node.localName.endsWith('-view')));
+  const cardsOf = config => [...(config?.cards ?? []),
+    ...(config?.sections ?? []).flatMap(section => section.cards ?? [])];
+  const isDashboard = panel => panel.localName === 'ha-panel-lovelace' || panel.localName === 'ha-panel-home';
+  // What is on the page, finished or not. `matches`: the active panel and the
+  // selected view fit the address, whatever they contain. `conflicts`: one of
+  // them does not. A dashboard still without a view does neither.
+  function structure() {
+    const panel = activePanel();
+    if (!panel) return { layouts: [], cards: [], configs: [], matches: false, conflicts: false };
+    const { prefix, path } = panel.route ?? {};
+    let matches = typeof prefix === 'string' && typeof path === 'string' &&
+      (prefix + path).replace(/\/$/, '') === window.location.pathname.replace(/\/$/, '');
+    if (!isDashboard(panel)) {
+      const content = one(panel, 'main, [role=main], #content') ??
+        one(panel, ':scope > :not(style,script,link,header,ha-top-app-bar-fixed)');
+      return { panel, layouts: content ? [content] : [], cards: [], configs: [], matches,
+        conflicts: !matches };
+    }
+    const hui = one(panel, 'hui-root'), view = one(hui, 'hui-view');
+    const index = view?.index ?? hui?.lovelace?.current_view;
+    const config = hui?.lovelace?.config?.views?.[index];
+    const target = path?.replace(/^\//, '') || '0';
+    const routed = matches;
+    matches &&= !!view && Number.isInteger(index) && !!config &&
+      (hui.lovelace.current_view === undefined || hui.lovelace.current_view === index) &&
+      (target === String(index) || target === config.path);
+    const layouts = layoutsOf(view);
+    return { panel, hui, view, layouts, matches, conflicts: !routed || (!!view && !matches),
+      configs: cardsOf(config),
+      cards: layouts.flatMap(layout => find(layout, 'hui-card')) };
+  }
   function selection() {
     const panel = activePanel();
     if (!panel) return;
@@ -379,7 +419,7 @@ function trackOutlet() {
     if (typeof prefix !== 'string' || typeof path !== 'string' ||
         (prefix + path).replace(/\/$/, '') !== window.location.pathname.replace(/\/$/, '')) return;
     let hui, view = panel, content, index, config;
-    if (panel.localName === 'ha-panel-lovelace' || panel.localName === 'ha-panel-home') {
+    if (isDashboard(panel)) {
       hui = one(panel, 'hui-root');
       view = one(hui, 'hui-view');
       if (!view) return;
@@ -389,8 +429,7 @@ function trackOutlet() {
       if (!Number.isInteger(index) || !config || (hui.lovelace.current_view !== undefined &&
           hui.lovelace.current_view !== index) ||
           (target !== String(index) && target !== config.path)) return;
-      const layouts = [view, view.shadowRoot].flatMap(tree =>
-        Array.from(tree?.children ?? []).filter(node => node.localName.endsWith('-view') && visible(node)));
+      const layouts = layoutsOf(view).filter(visible);
       if (layouts.length !== 1) return;
       content = layouts[0];
     } else {
@@ -404,17 +443,29 @@ function trackOutlet() {
     const rendered = renderedNode(content, renderPath);
     if (!rendered) return;
     const cards = find(content, 'hui-card').filter(laidOut);
-    const configs = [...(config?.cards ?? []),
-      ...(config?.sections ?? []).flatMap(section => section.cards ?? [])];
-    return { panel, hui, view, content, rendered, renderPath, index, cards, configs,
+    return { panel, hui, view, content, rendered, renderPath, index, cards, configs: cardsOf(config),
       bindings: cards.map(card => card.config) };
+  }
+  // The view being left, also when it never finished. Undefined: unknown.
+  function leaving() {
+    const selected = selection(), shape = structure();
+    const roots = selected ? [selected.content] :
+      shape.layouts.length ? shape.layouts : shape.view ? [shape.view] :
+        shape.panel && !isDashboard(shape.panel) ? [shape.panel] : [];
+    // A view from before this one may still be on the page too.
+    const earlier = visit?.prior?.roots.filter(node => node.isConnected) ?? [];
+    if (!roots.length && !earlier.length) return;
+    return { roots: Array.from(new Set([...roots, ...earlier])), content: selected?.content,
+      rendered: selected?.rendered, cards: selected?.cards ?? shape.cards,
+      configs: selected?.configs ?? shape.configs };
   }
   function committed(selected, prior) {
     if (!prior) return false;
-    if (selected.content !== prior.content) return true;
+    // `roots` also holds views from before the one being left.
+    if (prior.content ? !prior.roots.includes(selected.content) : gone(prior.roots)) return true;
     // On layout reuse require an actual mount bound to the selected view's
     // card configuration, not a sensor update or replacement in the old view.
-    return !prior.rendered.isConnected && selected.cards.length > 0 &&
+    return !prior.rendered?.isConnected && selected.cards.length > 0 &&
       selected.cards.every(card => !prior.cards.includes(card) && renderedNode(card) &&
         selected.configs.includes(card.config) && !prior.configs.includes(card.config));
   }
@@ -427,21 +478,23 @@ function trackOutlet() {
       a.cards.every((card, i) => card === b.cards[i] && a.bindings[i] === b.bindings[i]);
   }
   function current(state) {
-    return state === active && window.location.href === state.url && root.isConnected;
+    arrive();
+    return state === active && state.visit === visit && window.location.href === state.url && root.isConnected;
   }
   function stop() {
     if (!active) return;
-    window.clearInterval(active.timer);
-    active.resolve(false);
+    const state = active;
     active = undefined;
+    window.clearInterval(state.timer);
+    state.end();
+    state.broke(false);
   }
   // HA replaces a dashboard root with its configured first view between
   // removing the old panel and mounting hui-view. This gap is not a commit.
   function defaultViewRedirect(event) {
-    if (event.navigationType !== 'replace' || !outgoing ||
-        outgoing.content.isConnected || outgoing.rendered.isConnected) return false;
+    if (event.navigationType !== 'replace' || !visit?.prior || !gone(visit.prior.roots)) return false;
     const panel = activePanel();
-    if (panel?.localName !== 'ha-panel-lovelace') return false;
+    if (!panel || !isDashboard(panel)) return false;
     const { prefix, path } = panel.route ?? {};
     if (path !== '' || !/^\/[^/]+$/.test(prefix) ||
         window.location.pathname.replace(/\/$/, '') !== prefix) return false;
@@ -451,56 +504,118 @@ function trackOutlet() {
       event.destination.url === window.location.origin + prefix + '/' + first &&
       !hui.querySelector('hui-view') && !hui.shadowRoot?.querySelector('hui-view');
   }
+  // An announced address counts only once it is really the address.
+  function arrive() {
+    if (pending?.url === window.location.href) visit = pending;
+    if (visit?.url === window.location.href) pending = undefined;
+  }
   // Chromium fires navigate synchronously before history changes. The
   // document handle survives epoch retirement: even two pushStates in one
   // task must snapshot the intervening outlet before its route is replaced.
   window.navigation?.addEventListener('navigate', event => {
     if (event.destination.url === window.location.href) return;
-    const selected = selection();
-    if (selected || !defaultViewRedirect(event)) outgoing = selected;
+    arrive();
+    pending = { url: event.destination.url, since: clock(),
+      prior: defaultViewRedirect(event) ? visit.prior : leaving() };
   });
+  // What was there at the proof is still there, and fits the address. Cards may
+  // change and scroll away, but none may belong to the previous view.
+  function holds(proof) {
+    if (!proof) return false;
+    const { prior } = visit, shape = structure();
+    if (shape.conflicts) return false;
+    for (const part of ['panel', 'hui', 'view'])
+      if (proof[part] && proof[part] !== shape[part]) return false;
+    if (proof.content && !shape.layouts.includes(proof.content)) return false;
+    return !shape.layouts.some(node => node !== proof.content && prior?.roots.includes(node)) &&
+      !shape.cards.some(card => prior?.configs.includes(card.config) && !shape.configs.includes(card.config));
+  }
+  const proven = () => visit?.url === window.location.href && holds(visit.proof);
   function arm({ url, version, fresh }) {
     stop();
-    const state = active = { url, version, fresh, prior: outgoing };
-    state.loss = new Promise(resolve => { state.resolve = resolve; });
+    arrive();
+    if (visit?.url !== url) visit = { url, since: clock() };
+    if (fresh) visit.fresh = true;
+    const state = active = { url, version, visit };
+    state.ended = new Promise(resolve => { state.end = resolve; });
+    state.broken = new Promise(resolve => { state.broke = resolve; });
     function observe() {
       if (!current(state)) return stop();
-      const selected = selection();
-      if (state.painted && !same(selected, state.painted)) return stop();
-      if (selected) outgoing = selected;
+      // Tell the monitor, but keep tracking: a later paint may succeed.
+      if (state.watched && !proven()) {
+        state.broke(false);
+        state.watched = false;
+      }
     }
     state.timer = window.setInterval(observe, 100);
     observe();
   }
+  // Never wait for animation frames alone: a display that hangs stops them.
+  const pause = (state, ms, work) => new Promise(resolve => {
+    const timer = window.setTimeout(resolve, ms);
+    for (const event of [state.ended, work]) event?.then(() => {
+      window.clearTimeout(timer);
+      resolve();
+    });
+  });
+  // The selected view has finished its components and kept its place for two frames.
+  async function finished(state, selected, until) {
+    const waiting = () => current(state) && clock() < until && same(selected, selection());
+    async function during(work) {
+      let done = false;
+      const settled = work.then(() => { done = true; });
+      while (!done && waiting()) await pause(state, 50, settled);
+      return done && waiting();
+    }
+    const components = new Set([selected.panel, selected.hui, selected.view, selected.content,
+      selected.rendered, ...selected.renderPath, ...selected.cards]);
+    let complete = false;
+    const updates = Promise.all(Array.from(components, node => node?.updateComplete))
+      .then(results => { complete = !results.includes(false); }, () => {});
+    const frame = () => new Promise(resolve => window.requestAnimationFrame(resolve));
+    return await during(updates) && complete && await during(frame()) && await during(frame());
+  }
+  // true: this is certainly the new page. 'reload': 3 s passed without proof.
+  // false: stopped, armed again or moved to another address.
   async function paint(version) {
     const state = active;
-    if (state?.version !== version) return false;
-    const frame = () => Promise.race([state.loss,
-      new Promise(resolve => window.requestAnimationFrame(resolve))]);
+    if (state?.version !== version || !current(state)) return false;
+    if (proven()) return true;
+    const { proof: earlier, prior, fresh, since } = visit;
+    // This address was proven before but its view changed: give it 3 s from now.
+    const until = (earlier ? clock() : since) + limit;
+    const recognized = selected => earlier ?
+      !selected.cards.some(card => prior?.configs.includes(card.config) && !selected.configs.includes(card.config)) &&
+        !(prior?.roots.includes(selected.content) && selected.content !== earlier.content) :
+      fresh || committed(selected, prior);
+    function accept({ panel, hui, view, content }) {
+      visit.proof = { panel, hui, view, content };
+      return true;
+    }
     while (current(state)) {
+      if (earlier && proven()) return true;
       const selected = selection();
-      if (selected && (state.fresh || committed(selected, state.prior))) {
-        const components = new Set([selected.panel, selected.hui, selected.view, selected.content,
-          selected.rendered, ...selected.renderPath, ...selected.cards]);
-        const completed = await Promise.race([state.loss,
-          Promise.all(Array.from(components, node => node?.updateComplete))]);
-        if (!current(state)) return false;
-        if (!completed.includes(false) && same(selected, selection())) {
-          await frame();
-          await frame();
-          if (current(state) && same(selected, selection())) {
-            state.painted = outgoing = selected;
-            return true;
-          }
-        }
+      const known = selected && recognized(selected);
+      if (clock() >= until) {
+        if (known) return accept(selected);
+        const shape = structure();
+        if (!earlier && (fresh ? !shape.conflicts : prior && gone(prior.roots) && shape.matches))
+          return accept({ ...shape, content: shape.layouts[0] });
+        return 'reload';
       }
-      await frame();
+      if (known && await finished(state, selected, until)) return accept(selected);
+      if (current(state)) await pause(state, Math.min(50, Math.max(0, until - clock())));
     }
     return false;
   }
   return { arm, paint, stop,
-    monitor: version => active?.version === version && active.loss,
-    verify: version => active?.version === version && current(active) && same(active.painted, selection()) };
+    monitor: version => {
+      if (active?.version !== version || !current(active) || !proven()) return false;
+      if (!active.watched) active.broken = new Promise(resolve => { active.broke = resolve; });
+      active.watched = true;
+      return active.broken;
+    },
+    verify: version => active?.version === version && current(active) && proven() };
 }
 
 // Serialized by Playwright into the existing main world. Nothing outside this

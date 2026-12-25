@@ -43,7 +43,7 @@ function beginProductAttempt({ binding, pin, connect = tls.connect, onNative, on
     throw Error('product attempt rejected');
   const expected = Buffer.from(pin, 'hex');
   const listeners = new Set();
-  let started = false, lost = false, stopping = false, accepted = false, socket;
+  let started = false, requested = false, lost = false, stopping = false, accepted = false, socket;
   let cancel, finalUnread, failedCheck;
   function unread() {
     if (lost || stopping) return finalUnread;
@@ -130,6 +130,7 @@ function beginProductAttempt({ binding, pin, connect = tls.connect, onNative, on
               `Sec-WebSocket-Key: ${key}\r\n\r\n`);
             try {
               if (!current() || !active()) throw Error();
+              requested = true;
               socket.write(request, error => {
                 request.fill(0);
                 if (error) fail('product-upgrade-write');
@@ -172,6 +173,8 @@ function beginProductAttempt({ binding, pin, connect = tls.connect, onNative, on
   return Object.freeze({
     binding, open, active: () => !!active(), verified, unread,
     failedCheck: () => failedCheck,
+    // From here on the bridge may open this link, even if we close it at once.
+    requested: () => requested,
     pause() {
       if (!verified()) throw Error('product attempt rejected');
       try { socket.pause(); }
