@@ -1,11 +1,12 @@
 {
   "name": "Guition Remote Dashboard",
-  "version": "0.1.10",
+  "version": "0.1.11",
   "slug": "guition_remote",
   "description": "Native 1280x800 HA renderer for the original Guition JC8012P4A1",
   "arch": ["amd64"],
   "startup": "application",
   "boot": "manual",
+  "timeout": 30,
   "ingress": true,
   "ingress_port": 8099,
   "panel_admin": true,

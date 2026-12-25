@@ -6,7 +6,7 @@ function createProductInput({ current, check, dispatch, cancel, onLoss }) {
   if ([current, check, dispatch, cancel, onLoss].some(fn => typeof fn !== 'function'))
     throw Error('product input rejected');
   let lost = false, logicalHeld = false, mayHold = false, cancelled = false;
-  let x = 0, y = 0, queued = 0, tail = Promise.resolve(), closing, closeFailure;
+  let x = 0, y = 0, queued = 0, tail = Promise.resolve(), issued, waiting, closing, closeFailure;
   const active = () => !lost && current() === true;
   // Keep the reverse wire order until PAUSED, without retaining dispatch
   // permission. The panel may have already issued part of one more edge.
@@ -43,17 +43,38 @@ function createProductInput({ current, check, dispatch, cancel, onLoss }) {
   function accept(bytes) {
     if (lost) return false;
     try {
-      if (queued >= 32 || current() !== true || !gesture(bytes)) throw Error();
-      const kind = bytes[2], nextX = x, nextY = y;
+      if (current() !== true || !gesture(bytes)) throw Error();
+      const kind = bytes[2];
+      // The panel moves faster than a busy browser answers. The last contact
+      // is a move that has not started: let it carry this newer position.
+      if (kind === 2 && waiting) {
+        waiting.x = x; waiting.y = y;
+        return true;
+      }
+      if (queued >= 32) throw Error();
+      const contact = { x, y };
+      waiting = kind === 2 ? contact : undefined;
       queued++;
       void serial(async () => {
+        if (waiting === contact) waiting = undefined;
         if (await check() !== true || !active()) throw Error();
-        // Track the gesture at dispatch, not at admission: a previous queued
-        // up must not clear a later down that has since reached this target.
-        if (kind === 1) mayHold = true;
-        await dispatch(kind === 1 ? 'down' : kind === 2 ? 'move' : 'up', nextX, nextY, active);
-        // An issued up can be acknowledged after withdrawal, before close joins us.
-        if (kind === 3) mayHold = false;
+        // Track the gesture when Chromium receives it, not at admission or
+        // while its target is still being checked: Chromium refuses a cancel
+        // without a touch, and a queued up must not clear a later down.
+        const work = { sent: false };
+        issued = work;
+        const handed = () => {
+          work.sent = true;
+          if (kind === 1) mayHold = true;
+        };
+        const sending = Promise.resolve(dispatch(kind === 1 ? 'down' : kind === 2 ? 'move' : 'up',
+          contact.x, contact.y, active, handed)).then(() => {
+          if (!work.sent) handed();
+          // An issued up can be acknowledged after withdrawal, before close joins us.
+          if (kind === 3) mayHold = false;
+        }).finally(() => { if (issued === work) issued = undefined; });
+        work.settled = sending.catch(() => {});
+        await sending;
       }).catch(() => withdraw(true)).finally(() => { queued--; });
       return true;
     } catch {
@@ -64,28 +85,25 @@ function createProductInput({ current, check, dispatch, cancel, onLoss }) {
   function close() {
     if (closing) return closing;
     withdraw();
-    async function bounded(work) {
-      let timer;
-      try {
-        return await Promise.race([
-          Promise.resolve(work).then(() => true, () => false),
-          new Promise(resolve => { timer = setTimeout(() => resolve(false), 750); })
-        ]);
-      } finally { clearTimeout(timer); }
-    }
     closing = (async () => {
-      // Join an issued CDP operation before cancelling on the same target.
-      // A stalled operation must not hold renderer shutdown indefinitely.
-      let safe = await bounded(tail);
-      if (!safe) closeFailure = 'input-join';
-      if (mayHold && !cancelled) {
-        cancelled = true;
-        if (!await bounded(Promise.resolve().then(cancel))) {
-          closeFailure ??= 'input-cancel';
-          safe = false;
+      // Only a touch that Chromium may already have can hold up retirement.
+      // Checks and contacts still waiting are dropped with this owner.
+      let timer, safe = true;
+      const limit = new Promise(resolve => { timer = setTimeout(() => resolve('late'), 10000); });
+      try {
+        const work = issued;
+        if (work && await Promise.race([work.settled, limit]) === 'late' && work.sent) {
+          closeFailure = 'input-join';
+          return false;
         }
-      }
-      return safe;
+        if (mayHold && !cancelled) {
+          cancelled = true;
+          const done = Promise.resolve().then(cancel).then(() => true, () => false);
+          safe = await Promise.race([done, limit]) === true;
+          if (!safe) closeFailure = 'input-cancel';
+        }
+        return safe;
+      } finally { clearTimeout(timer); }
     })();
     return closing;
   }

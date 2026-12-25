@@ -123,7 +123,11 @@ function requestHeaders(origin, path, { method, headers, body, credentials, redi
   return { ...fixed, 'Content-Type': type, 'Content-Length': Buffer.byteLength(body) };
 }
 
-function httpExchange(origin, path, init, budget, now, options, owner) {
+// `trace` belongs to a reported login. It learns whether Home Assistant was
+// reached (`connected`), gave a whole answer (`answered`), and which `status`.
+// Once a traced token request is connected, a token may exist: its answer gets
+// `grace` ms after an abort or the deadline, for revocation only.
+function httpExchange(origin, path, init, budget, now, options, owner, trace) {
   const url = origin + path;
   const headers = requestHeaders(origin, path, init);
   const issuing = path === '/auth/token';
@@ -136,12 +140,24 @@ function httpExchange(origin, path, init, budget, now, options, owner) {
     let grace;
     let size = 0;
     const chunks = [];
-    const stop = guard(budget, now, fail, () => {
+    const late = () => {
+      if (!trace.connected) return fail();
+      grace ??= setTimeout(fail, trace.grace);
+    };
+    const stop = issuing && trace ? guard(budget, now, late) : guard(budget, now, fail, () => {
       // The server can already have issued a token. Drain in-flight grant
       // bytes briefly for revocation only, never beyond the original deadline.
       if (issuing && req.writableFinished) grace = setTimeout(fail, 250);
       else fail();
     });
+    if (trace) {
+      trace.connected = false;
+      req.on('socket', socket => {
+        const reached = () => { trace.connected = true; };
+        if (socket.connecting) socket.once('connect', reached);
+        else reached();
+      });
+    }
 
     function finish(ended) {
       if (settled) return;
@@ -149,6 +165,10 @@ function httpExchange(origin, path, init, budget, now, options, owner) {
       stop();
       clearTimeout(grace);
       const status = response?.statusCode;
+      if (trace && ended && response.complete) {
+        trace.answered = true;
+        trace.status = status;
+      }
       let refresh;
       try {
         const text = decode(Buffer.concat(chunks, size));
@@ -159,7 +179,9 @@ function httpExchange(origin, path, init, budget, now, options, owner) {
           if (issuing && refreshKeys === 1) refresh = body.refresh_token;
           check(valid);
         }
-        check(ended && live(budget, now) && req.writableFinished && response.complete &&
+        // A whole answer to a traced revocation counts even at its limit.
+        const timely = live(budget, now) || (trace && path === '/auth/revoke');
+        check(ended && timely && req.writableFinished && response.complete &&
           status === 200 && response.httpVersion === '1.1' && !response.rawTrailers.length);
         const fields = response.headersDistinct;
         const length = fields['content-length'];
@@ -190,15 +212,20 @@ function httpExchange(origin, path, init, budget, now, options, owner) {
     }
 
     function fail() { finish(false); }
-    req.on('error', fail);
-    req.on('information', fail);
-    req.on('upgrade', (_, socket) => { fail(); socket.destroy(); });
+    // Answered, but not with anything Home Assistant should send here.
+    function invalid() {
+      if (trace && !settled) trace.answered = true;
+      fail();
+    }
+    req.on('error', error => /^HPE_(?!INVALID_EOF_STATE)/.test(error?.code) ? invalid() : fail());
+    req.on('information', invalid);
+    req.on('upgrade', (_, socket) => { invalid(); socket.destroy(); });
     req.on('response', res => {
       response = res;
       res.on('error', fail);
       res.on('aborted', fail);
       res.on('data', chunk => {
-        if (size + chunk.length > REPLY_LIMIT) return fail();
+        if (size + chunk.length > REPLY_LIMIT) return invalid();
         size += chunk.length;
         chunks.push(chunk);
       });
@@ -360,24 +387,36 @@ function createHaTransport({ origin, WebSocket, loopback = false, now = () => pe
       Number(origin.split(':')[2]) <= 65535 && new URL(origin).origin === origin);
   } else check(origin === 'http://homeassistant:8123');
   const socketUrl = `ws://${new URL(origin).host}/api/websocket`;
-  const options = { agent: false, family: 4, lookup: privateLookup(), maxHeaderSize: HEADER_LIMIT };
+  const lookup = () => ({ agent: false, family: 4, lookup: privateLookup(), maxHeaderSize: HEADER_LIMIT });
+  const pinned = lookup();
 
   let owner;
-  async function exchange(url, init, deadline) {
+  async function exchange(url, init, deadline, trace, options = pinned) {
     try {
       const budget = { signal: init.signal, deadline };
       check(live(budget, now) && typeof url === 'string' && url.startsWith(`${origin}/`));
-      return await httpExchange(origin, url.slice(origin.length), init, budget, now, options, owner);
+      return await httpExchange(origin, url.slice(origin.length), init, budget, now, options, owner, trace);
     } catch {
       owner?.fail(url === `${origin}/auth/revoke` ? 'revocation' : 'transport');
       throw failure();
     }
   }
 
-  async function open(url, { signal, deadline, followRedirects }) {
+  async function open(url, { signal, deadline, followRedirects }, options = pinned) {
     const budget = { signal, deadline };
     check(live(budget, now) && url === socketUrl && followRedirects === false);
     return proofSocket(WebSocket, url, budget, now, options, owner);
+  }
+
+  // One reported login or later revocation: its own address lookup, pinned for
+  // as long as it lasts. Home Assistant may have moved since the previous one.
+  function connection() {
+    check(!owner);
+    const options = lookup();
+    return Object.freeze({
+      request: (url, init, deadline, trace) => exchange(url, init, deadline, trace, options),
+      openSocket: (url, budget) => open(url, budget, options)
+    });
   }
 
   async function request(url, init, deadline) {
@@ -396,7 +435,7 @@ function createHaTransport({ origin, WebSocket, loopback = false, now = () => pe
       get possible() { return owner.possible; },
       get socket() { return owner.socket; } });
   } });
-  return Object.freeze({ request, openSocket });
+  return Object.freeze({ request, openSocket, connection });
 }
 
 module.exports = { createHaTransport, claimProofTransport };

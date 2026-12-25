@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.11
+
+- The App keeps running when the panel loses power or Wi-Fi, when Home Assistant restarts and when a device sends a bad request. It waits for the panel without a limit and checks the page and account again before showing them.
+- A new page that is slow, empty or keeps loading appears after about 3 seconds, or is reloaded once. Moving content, such as a clock, no longer makes the screen check fail.
+- After a crash or cut-off stop, the next start checks the leftover browser profile lock and continues if the profile is unused. Never delete the lock or profile by hand.
+- A wide sideways swipe no longer makes the browser go back a page, which interrupted the picture or stopped the App. Long swipes no longer overload the connection.
+- Going back to an earlier page, or opening another before the first has loaded, no longer stops the App or leaves the panel without a picture.
+- If the App itself keeps refusing the panel, it reloads the page. It stops only after at least 20 refusals and 10 minutes without a picture.
+- First-time setup no longer closes while you sign in because the page changes.
+- Fixed an occasional stop right after the App starts, with `guition startup rejected: kiosk` or `guition kiosk lost` in the log. The App also starts and keeps waiting when Home Assistant accepts connections but does not answer yet.
+- After a wrong panel password, new logins from that address wait 1 to 30 seconds. This postpones a Home Assistant IP ban but does not prevent it.
+- The App may now take up to 30 seconds to stop cleanly.
+- Turn the panel off and update the App in place. Keep your settings, port mapping, enrollment and V3 navigation firmware. No reflash is needed. After two clean starts, turn on **Start on boot** and **Watchdog**. See **What the App recovers from** in Documentation.
+
 ## 0.1.10
 
 - Fixed a screen that could stay dark when navigating to or from Home Assistant’s Home dashboard, including through the sidebar or an area card.

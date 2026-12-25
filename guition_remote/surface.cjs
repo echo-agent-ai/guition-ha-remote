@@ -49,6 +49,12 @@ function samePlane(a, b) {
   return snapshots.has(a) && snapshots.has(b) && snapshots.get(a).equals(snapshots.get(b));
 }
 
+// Everything before the pixels: header, window name and colour table.
+function sameFormat(a, b) {
+  return snapshots.has(a) && snapshots.has(b) && a.pixelOffset === b.pixelOffset &&
+    snapshots.get(a).subarray(0, a.pixelOffset).equals(snapshots.get(b).subarray(0, b.pixelOffset));
+}
+
 function fullRoot(buffer, offset) {
   return buffer.readUInt32LE(offset) === 0 &&
     buffer.readUInt16LE(offset + 4) === WIDTH && buffer.readUInt16LE(offset + 6) === HEIGHT;
@@ -154,4 +160,4 @@ function createCheckpoints() {
   return { advance };
 }
 
-module.exports = { parsePlane, samePlane, createDamageTracker, createCheckpoints };
+module.exports = { parsePlane, samePlane, sameFormat, createDamageTracker, createCheckpoints };
